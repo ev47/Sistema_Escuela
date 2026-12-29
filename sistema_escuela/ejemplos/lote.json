@@ -1,0 +1,16 @@
+[
+  {
+    "docente_id": 1,
+    "materia_id": 1,
+    "grupo_id": 1,
+    "dia": 2,
+    "bloque": {"jornada_id": 1, "inicio_min": 560, "fin_min": 620}
+  },
+  {
+    "docente_id": 2,
+    "materia_id": 2,
+    "grupo_id": 1,
+    "dia": 2,
+    "bloque": {"jornada_id": 1, "inicio_min": 620, "fin_min": 680}
+  }
+]

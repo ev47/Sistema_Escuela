@@ -1,0 +1,58 @@
+erDiagram
+    docentes ||--o{ especialidades_docente : posee
+    materias ||--o{ especialidades_docente : habilita
+    jornadas_config ||--o{ grupos : organiza
+    jornadas_config ||--o{ bloques_jornada : define
+    especialidades_docente ||--o{ asignaciones : permite
+    grupos ||--o{ asignaciones : recibe
+    bloques_jornada ||--o{ asignaciones : delimita
+    auditoria_validaciones ||--o{ asignaciones : registra
+
+    docentes {
+        int id PK
+        string nombre
+    }
+    materias {
+        int id PK
+        string nombre UK
+    }
+    especialidades_docente {
+        int docente_id PK, FK
+        int materia_id PK, FK
+    }
+    jornadas_config {
+        int id PK
+        string turno UK
+        int inicio_min
+        int fin_min
+        int receso_inicio_min
+        int receso_min
+    }
+    grupos {
+        int id PK
+        string nombre
+        int jornada_id FK
+    }
+    bloques_jornada {
+        int jornada_id PK, FK
+        int inicio_min PK
+        int fin_min PK
+    }
+    asignaciones {
+        int id PK
+        int docente_id FK
+        int materia_id FK
+        int grupo_id FK
+        int jornada_id FK
+        int dia
+        int inicio_min FK
+        int fin_min FK
+        int auditoria_id FK
+    }
+    auditoria_validaciones {
+        int id PK
+        datetime fecha_utc
+        string estado
+        int cantidad
+        text errores_json
+    }

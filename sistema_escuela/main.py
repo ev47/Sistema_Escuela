@@ -1,0 +1,3825 @@
+"""Sistema Escuela. Ejecute python main.py junto a la carpeta horarios/.
+
+El menú dirige la interacción. El repositorio gestiona la conexión y
+ServicioHorarios conserva todas las reglas de validación y guardado.
+"""
+
+from __future__ import annotations
+from dotenv import load_dotenv 
+
+import json
+import os
+import sys
+from collections import Counter
+from dataclasses import asdict
+from datetime import datetime, timedelta
+from getpass import getpass
+from io import BytesIO
+from pathlib import Path
+
+from horarios import (
+    Asignacion,
+    Bloque,
+    Grupo,
+    HorarioRepository,
+    JornadaConfig,
+    ServicioHorarios
+)
+
+from horarios.config import crear_repositorio
+
+from horarios.dominio import (
+    MAX_MINUTOS_SEMANA,
+    TURNOS,
+    Horario,
+    hhmm
+)
+
+
+DIAS = dict(
+    enumerate(
+        (
+            "Lunes",
+            "Martes",
+            "Miércoles",
+            "Jueves",
+            "Viernes",
+        ),
+        1
+    )
+)
+
+RAIZ = Path(__file__).resolve().parent
+load_dotenv(RAIZ / ".env")
+
+# ============================================================
+# CONEXIÓN A LA BASE DE DATOS
+# ============================================================
+
+def conectar():
+
+    entorno = dict(os.environ)
+
+    motor = entorno.get(
+        "DB_ENGINE",
+        "oracle"
+    ).strip().lower()
+
+    if motor == "oracle":
+
+        if not entorno.get("ORACLE_DSN", "").strip():
+            entorno["ORACLE_DSN"] = "127.0.0.1:1523/FREEPDB1"
+
+        if not entorno.get("ORACLE_USER", "").strip():
+            entorno["ORACLE_USER"] = input(
+                "Usuario de Oracle > "
+            ).strip()
+
+        if not entorno.get("ORACLE_PASSWORD"):
+            entorno["ORACLE_PASSWORD"] = getpass(
+                "Contraseña de Oracle > "
+            )
+
+    elif motor == "postgres":
+
+        for clave, campo in (
+            ("PGHOST", "Servidor"),
+            ("PGDATABASE", "Base"),
+            ("PGUSER", "Usuario")
+        ):
+
+            if not entorno.get(clave):
+                entorno[clave] = input(
+                    f"{campo} de PostgreSQL > "
+                ).strip()
+
+        if not entorno.get("PGPASSWORD"):
+            entorno["PGPASSWORD"] = getpass(
+                "Contraseña de PostgreSQL > "
+            )
+
+    elif motor == "sqlite":
+
+        ruta = entorno.get(
+            "SQLITE_PATH",
+            "horarios.sqlite3"
+        )
+
+        if ruta != ":memory:" and not Path(ruta).is_file():
+            raise ValueError(
+                f"No se encontró la base SQLite en {ruta}. "
+                "Revise SQLITE_PATH."
+            )
+
+    repo = crear_repositorio(entorno)
+
+    try:
+
+        if (
+            motor == "sqlite"
+            and entorno.get("SQLITE_PATH") == ":memory:"
+        ):
+            repo.inicializar()
+
+        with repo.transaccion(escritura=False):
+            clases = len(repo.listar_asignaciones())
+
+        print(
+            f"Conexión activa · {motor.upper()} · "
+            f"{clases} clases guardadas"
+        )
+
+        return repo
+
+    except BaseException:
+        repo.cerrar()
+        raise
+
+
+def leer_horario(repo: HorarioRepository) -> Horario:
+
+    with repo.transaccion(escritura=False):
+
+        return Horario(
+            docentes=repo.listar_docentes(),
+            materias=repo.listar_materias(),
+            grupos=repo.listar_grupos(),
+            jornadas=repo.listar_jornadas(),
+            bloques=repo.listar_bloques(),
+            asignaciones=repo.listar_asignaciones()
+        )
+
+
+# ============================================================
+# MANEJO DE ERRORES
+# ============================================================
+
+def mensaje_error(error):
+
+    if isinstance(error, ModuleNotFoundError):
+
+        paquete = {
+            "psycopg": '"psycopg[binary]"'
+        }.get(error.name, error.name)
+
+        return (
+            "Falta una dependencia. Ejecute en la terminal\n"
+            f"python -m pip install {paquete}"
+        )
+
+    if isinstance(error, FileNotFoundError):
+        return f"No se encontró el archivo {error.filename}."
+
+    if isinstance(error, FileExistsError):
+        return (
+            "Ese archivo ya existe. "
+            "Elija otro nombre para conservar el anterior."
+        )
+
+    texto = (
+        str(error).splitlines()[0]
+        if str(error)
+        else type(error).__name__
+    )
+
+    if "ORA-01017" in texto:
+        return (
+            "Oracle rechazó las credenciales. "
+            "Revise el usuario, la clave y el servicio."
+        )
+
+    if "ORA-00942" in texto or "no such table" in texto:
+        return (
+            "Faltan tablas o permisos. "
+            "Compruebe el esquema y la conexión elegidos."
+        )
+
+    if any(
+        x in texto.lower()
+        for x in (
+            "ora-00001",
+            "unique constraint",
+            "duplicate key"
+        )
+    ):
+        return (
+            "Ese registro ya existe. "
+            "Revise los datos antes de volver a intentarlo."
+        )
+
+    return texto
+
+
+# ============================================================
+# UTILIDADES GENERALES DE CONSOLA
+# ============================================================
+
+class Cancelar(Exception):
+    """Regresa al menú actual sin modificar los datos."""
+
+
+def titulo(texto):
+
+    print("\n" + "═" * 64)
+    print(texto)
+    print("═" * 64)
+
+
+def tabla(encabezados, filas):
+
+    datos = [
+        tuple(str(x) for x in fila)
+        for fila in filas
+    ]
+
+    if not datos:
+        print("Sin registros.")
+        return
+
+    anchos = [
+        max(len(x) for x in col)
+        for col in zip(
+            encabezados,
+            *datos,
+            strict=True
+        )
+    ]
+
+    def imprimir(fila):
+
+        print(
+            "  ".join(
+                x.ljust(n)
+                for x, n in zip(
+                    fila,
+                    anchos,
+                    strict=True
+                )
+            ).rstrip()
+        )
+
+    imprimir(encabezados)
+
+    print("  ".join("─" * n for n in anchos))
+
+    for fila in datos:
+        imprimir(fila)
+
+
+def confirmar(pregunta):
+
+    respuesta = input(
+        f"{pregunta} [s/N] > "
+    ).strip().lower()
+
+    return respuesta in {"s", "si", "sí"}
+
+
+def pedir(campo):
+
+    valor = input(f"{campo} > ").strip()
+
+    if valor == "0":
+        raise Cancelar
+
+    return valor
+
+
+def nombre(campo):
+
+    while True:
+
+        texto = pedir(campo)
+
+        if 1 <= len(texto) <= 120 and texto.isprintable():
+            return texto
+
+        print(
+            "Escriba entre 1 y 120 caracteres. "
+            "Use 0 para cancelar."
+        )
+
+
+def elegir(campo, opciones):
+
+    if not opciones:
+        raise ValueError(
+            f"Sin opciones para «{campo}». "
+            "Revise los catálogos."
+        )
+
+    print(f"\n{campo}")
+
+    for clave, etiqueta in sorted(opciones.items()):
+        print(f"  {clave}. {etiqueta}")
+
+    while True:
+
+        valor = pedir(
+            "Seleccione un número (0 para cancelar)"
+        )
+
+        if (
+            valor.isdecimal()
+            and len(valor) <= 10
+            and int(valor) in opciones
+        ):
+            return int(valor)
+
+        print("Seleccione uno de los números de la lista.")
+
+
+def leer_hora(campo, final=False):
+
+    while True:
+
+        texto = pedir(f"{campo} (HH:MM)")
+
+        if final and texto == "24:00":
+            return 1440
+
+        h, _, m = texto.partition(":")
+
+        if (
+            1 <= len(h) <= 2
+            and len(m) == 2
+            and h.isdecimal()
+            and m.isdecimal()
+        ):
+
+            if int(h) < 24 and int(m) < 60:
+                return 60 * int(h) + int(m)
+
+        print(
+            "Ingrese una hora como 07:30. "
+            "Use 0 para cancelar."
+        )
+
+
+# ============================================================
+# FORMATO DE HORARIOS
+# ============================================================
+
+def etiqueta_jornada(j):
+
+    return (
+        f"{j.turno} · "
+        f"{hhmm(j.inicio_min)}–{hhmm(j.fin_min)} · "
+        f"receso {hhmm(j.receso_inicio_min)}–"
+        f"{hhmm(j.receso_fin_min)}"
+    )
+
+
+def opciones_grupos(h):
+
+    return {
+        i: f"{g.nombre} · {h.jornadas[g.jornada_id].turno}"
+        for i, g in h.grupos.items()
+    }
+
+
+def opciones_docentes(h):
+
+    return {
+        i: f"{d.nombre} · " + (
+            ", ".join(
+                h.materias[m]
+                for m in sorted(d.especialidades)
+            )
+            or "Sin especialidad"
+        )
+        for i, d in h.docentes.items()
+    }
+
+
+def ordenar(clases):
+
+    return sorted(
+        clases,
+        key=lambda a: (
+            a.dia,
+            a.bloque.inicio_min,
+            a.grupo_id,
+            a.docente_id
+        )
+    )
+
+
+def detalle(h, clase):
+
+    return (
+        DIAS[clase.dia],
+        str(clase.bloque),
+        h.grupos[clase.grupo_id].nombre,
+        h.materias[clase.materia_id],
+        h.docentes[clase.docente_id].nombre
+    )
+
+
+def carga_docentes(h):
+
+    minutos = Counter()
+
+    for a in h.asignaciones:
+        minutos[a.docente_id] += a.bloque.duracion
+
+    for i, docente in sorted(h.docentes.items()):
+
+        yield (
+            i,
+            docente.nombre,
+            minutos[i],
+            MAX_MINUTOS_SEMANA - minutos[i]
+        )
+
+
+# ============================================================
+# MANEJO DE ARCHIVOS JSON
+# ============================================================
+
+def leer_json(ruta):
+
+    datos = json.loads(
+        ruta.read_text(encoding="utf-8-sig")
+    )
+
+    if not isinstance(datos, list):
+        raise ValueError(
+            "El JSON debe contener una lista de clases."
+        )
+
+    lote = []
+
+    for numero, fila in enumerate(datos, 1):
+
+        try:
+
+            if not isinstance(fila, dict):
+                raise TypeError("Se esperaba un objeto.")
+
+            campos = fila.copy()
+
+            bloque = Bloque(
+                **campos.pop("bloque")
+            )
+
+            clase = Asignacion(
+                bloque=bloque,
+                **campos
+            )
+
+            if any(
+                type(n) is not int
+                for n in (
+                    clase.dia,
+                    bloque.inicio_min,
+                    bloque.fin_min
+                )
+            ):
+                raise ValueError(
+                    "Día y minutos deben ser enteros."
+                )
+
+        except (KeyError, TypeError, ValueError) as error:
+
+            raise ValueError(
+                f"Revise la fila {numero} del JSON. {error}"
+            ) from error
+
+        lote.append(clase)
+
+    return lote
+
+
+def guardar_archivo(
+    datos: bytes,
+    prefijo: str,
+    extension: str
+):
+
+    sugerido = (
+        f"{prefijo}_"
+        f"{datetime.now():%Y%m%d_%H%M%S}"
+        f"{extension}"
+    )
+
+    entrada = pedir(
+        f"Nombre de archivo "
+        f"[Enter para {sugerido}, 0 para cancelar]"
+    ) or sugerido
+
+    if (
+        Path(entrada).name != entrada
+        or entrada in {".", ".."}
+    ):
+        raise ValueError(
+            "Escriba solo el nombre del archivo, sin carpetas."
+        )
+
+    if not entrada.lower().endswith(extension):
+        entrada += extension
+
+    carpeta = RAIZ / "exportaciones"
+
+    carpeta.mkdir(exist_ok=True)
+
+    destino = carpeta / entrada
+
+    with destino.open("xb") as archivo:
+        archivo.write(datos)
+
+    print(f"Archivo creado en {destino}")
+
+
+# ============================================================
+# EXPORTACIÓN A EXCEL
+# ============================================================
+
+def libro_excel(h: Horario) -> bytes:
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    libro = Workbook()
+
+    libro.remove(libro.active)
+
+    libro.properties.creator = "Sistema Escuela"
+
+    def hoja(nombre, resumen, columnas, filas, formatos):
+
+        ws = libro.create_sheet(nombre)
+
+        ws.sheet_view.showGridLines = False
+
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.sheet_properties.tabColor = "087F79"
+
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+
+        ws.freeze_panes = "A5"
+        ws.print_title_rows = "1:4"
+
+        ultima = get_column_letter(len(columnas))
+
+        for n, (texto, color, alto) in enumerate(
+            [
+                (nombre, "15334C", 32),
+                (resumen, "087F79", 23)
+            ],
+            1
+        ):
+
+            ws.merge_cells(f"A{n}:{ultima}{n}")
+
+            celda = ws.cell(n, 1, texto)
+
+            celda.font = Font(
+                name="Calibri",
+                color="FFFFFF",
+                size=15 if n == 1 else 11,
+                bold=True
+            )
+
+            celda.fill = PatternFill(
+                "solid",
+                fgColor=color
+            )
+
+            celda.alignment = Alignment(
+                vertical="center",
+                indent=1
+            )
+
+            ws.row_dimensions[n].height = alto
+
+        for c, (etiqueta, ancho) in enumerate(columnas, 1):
+
+            ws.column_dimensions[
+                get_column_letter(c)
+            ].width = ancho
+
+            celda = ws.cell(4, c, etiqueta)
+
+            celda.font = Font(
+                bold=True,
+                color="FFFFFF"
+            )
+
+            celda.fill = PatternFill(
+                "solid",
+                fgColor="275675"
+            )
+
+            celda.alignment = Alignment(
+                vertical="center",
+                indent=1
+            )
+
+        ws.row_dimensions[4].height = 24
+
+        for n, fila in enumerate(filas, 5):
+
+            lineas = 1
+
+            for c, valor in enumerate(fila, 1):
+
+                celda = ws.cell(n, c, valor)
+
+                if isinstance(valor, str):
+
+                    celda.data_type = "s"
+
+                    lineas = max(
+                        lineas,
+                        1 + len(valor) // (
+                            columnas[c - 1][1] - 4
+                        )
+                    )
+
+                celda.font = Font(color="15334C")
+
+                celda.fill = PatternFill(
+                    "solid",
+                    fgColor="EBF5F5" if n % 2 else "FFFFFF"
+                )
+
+                celda.alignment = Alignment(
+                    vertical="center",
+                    wrap_text=True,
+                    indent=1
+                )
+
+                if c in formatos:
+
+                    formato = formatos[c]
+
+                    if formato == "hh:mm" and valor == 1:
+                        formato = "[h]:mm"
+
+                    celda.number_format = formato
+
+            ws.row_dimensions[n].height = min(
+                400,
+                21 * lineas
+            )
+
+        ws.auto_filter.ref = (
+            f"A4:{ultima}{ws.max_row}"
+        )
+
+        ws.print_area = (
+            f"A1:{ultima}{ws.max_row}"
+        )
+
+    clases = ordenar(h.asignaciones)
+
+    # Hoja 1. Horario semanal
+
+    hoja(
+        "Horario semanal",
+
+        (
+            f"Sistema Escuela   /   "
+            f"{len(clases)} clases guardadas   /   "
+            f"{len(h.grupos)} grupos"
+        ),
+
+        [
+            ("Día", 16),
+            ("Inicio", 13),
+            ("Fin", 13),
+            ("Grupo", 14),
+            ("Jornada", 18),
+            ("Materia", 25),
+            ("Docente", 28)
+        ],
+
+        (
+            (
+                DIAS[a.dia],
+                a.bloque.inicio_min / 1440,
+                a.bloque.fin_min / 1440,
+                h.grupos[a.grupo_id].nombre,
+                h.jornadas[a.bloque.jornada_id].turno,
+                h.materias[a.materia_id],
+                h.docentes[a.docente_id].nombre
+            )
+            for a in clases
+        ),
+
+        {
+            2: "hh:mm",
+            3: "hh:mm"
+        }
+    )
+
+    # Hoja 2. Carga docente
+
+    hoja(
+        "Carga docente",
+
+        (
+            f"{len(h.docentes)} docentes   /   "
+            f"Máximo semanal de "
+            f"{hhmm(MAX_MINUTOS_SEMANA)} horas"
+        ),
+
+        [
+            ("ID", 10),
+            ("Docente", 33),
+            ("Asignado", 18),
+            ("Disponible", 18)
+        ],
+
+        (
+            (
+                i,
+                nom,
+                timedelta(minutes=usado),
+                timedelta(minutes=libre)
+            )
+            for i, nom, usado, libre in carga_docentes(h)
+        ),
+
+        {
+            3: "[h]:mm",
+            4: "[h]:mm"
+        }
+    )
+
+    # Hoja 3. Jornadas
+
+    hoja(
+        "Jornadas",
+
+        "Ventanas de clase y recesos configurados",
+
+        [
+            ("Turno", 20),
+            ("Inicio", 14),
+            ("Fin", 14),
+            ("Inicio receso", 20),
+            ("Fin receso", 18)
+        ],
+
+        (
+            (
+                j.turno,
+                j.inicio_min / 1440,
+                j.fin_min / 1440,
+                j.receso_inicio_min / 1440,
+                j.receso_fin_min / 1440
+            )
+            for _, j in sorted(h.jornadas.items())
+        ),
+
+        {
+            2: "hh:mm",
+            3: "hh:mm",
+            4: "hh:mm",
+            5: "hh:mm"
+        }
+    )
+
+    salida = BytesIO()
+
+    libro.save(salida)
+
+    return salida.getvalue()
+
+
+# ============================================================
+# CLASE PRINCIPAL DEL SISTEMA
+# ============================================================
+
+class SistemaEscuelaConsola:
+
+    def __init__(self, repo: HorarioRepository):
+
+        self.repo = repo
+        self.servicio = ServicioHorarios(repo)
+
+        self.borrador: list[Asignacion] = []
+
+
+    # ========================================================
+    # CONTROL GENERAL DE MENÚS
+    # ========================================================
+
+
+    # ========================================================
+    # INTERFAZ GRÁFICA ASIGNADOC
+    # ========================================================
+
+    def iniciar_interfaz(self):
+
+        import customtkinter as ctk
+        from tkinter import messagebox
+
+        self.ctk = ctk
+        self.messagebox = messagebox
+
+        ctk.set_appearance_mode("light")
+        ctk.set_default_color_theme("green")
+
+        self.colores = {
+            "fondo": "#F4F7F8",
+            "menu": "#15334C",
+            "verde": "#087F79",
+            "blanco": "#FFFFFF",
+            "texto": "#15334C",
+            "gris": "#64748B",
+            "borde": "#DCE5E8"
+        }
+
+        self.ventana = ctk.CTk()
+        self.ventana.title("AsignaDoc | Sistema Escuela")
+        self.ventana.geometry("1400x850")
+        self.ventana.minsize(1050, 650)
+        self.ventana.configure(fg_color=self.colores["fondo"])
+
+        self.ventana.grid_columnconfigure(1, weight=1)
+        self.ventana.grid_rowconfigure(0, weight=1)
+
+        self.ventana.protocol(
+            "WM_DELETE_WINDOW",
+            self.cerrar_interfaz
+        )
+
+        self.crear_menu_visual()
+
+        self.area = ctk.CTkScrollableFrame(
+            self.ventana,
+            fg_color=self.colores["fondo"],
+            corner_radius=0
+        )
+
+        self.area.grid(
+            row=0,
+            column=1,
+            sticky="nsew"
+        )
+
+        menu_original = self.menu
+        self.menu = self.menu_visual
+
+        try:
+            self.panel_principal_visual()
+            self.ventana.mainloop()
+        finally:
+            self.menu = menu_original
+
+
+    def crear_menu_visual(self):
+
+        ctk = self.ctk
+
+        self.sidebar = ctk.CTkFrame(
+            self.ventana,
+            width=260,
+            corner_radius=0,
+            fg_color=self.colores["menu"]
+        )
+
+        self.sidebar.grid(
+            row=0,
+            column=0,
+            sticky="nsew"
+        )
+
+        self.sidebar.grid_propagate(False)
+
+        ctk.CTkLabel(
+            self.sidebar,
+            text="AsignaDoc",
+            font=("Arial", 32, "bold"),
+            text_color="#FFFFFF"
+        ).pack(pady=(35, 5))
+
+        ctk.CTkLabel(
+            self.sidebar,
+            text="SISTEMA ESCUELA",
+            font=("Arial", 12, "bold"),
+            text_color="#A9C8D5"
+        ).pack(pady=(0, 20))
+
+        ctk.CTkLabel(
+            self.sidebar,
+            text="Instituto Técnico\\nPrimero de Mayo",
+            font=("Arial", 15),
+            text_color="#FFFFFF"
+        ).pack(pady=(0, 30))
+
+        opciones = [
+            ("Panel principal", self.panel_principal_visual),
+            ("Carga académica", self.carga_academica_visual),
+            ("Horarios y carga docente", self.menu_horarios),
+            ("Programación de clases", self.menu_clases),
+            ("Docentes y materias", self.menu_docentes),
+            ("Grupos y jornadas", self.menu_grupos),
+            ("Historial de validaciones", self.menu_historial),
+            ("Excel y archivos JSON", self.menu_archivos)
+        ]
+
+        for texto, accion in opciones:
+
+            ctk.CTkButton(
+                self.sidebar,
+                text=texto,
+                command=accion,
+                height=45,
+                anchor="w",
+                corner_radius=8,
+                fg_color="transparent",
+                hover_color=self.colores["verde"],
+                text_color="#FFFFFF",
+                font=("Arial", 14)
+            ).pack(
+                fill="x",
+                padx=15,
+                pady=4
+            )
+
+        ctk.CTkButton(
+            self.sidebar,
+            text="Cerrar sistema",
+            command=self.cerrar_interfaz,
+            fg_color="#B94B4B",
+            hover_color="#963737",
+            height=40
+        ).pack(
+            side="bottom",
+            fill="x",
+            padx=20,
+            pady=20
+        )
+
+        self.estado_conexion = ctk.CTkLabel(
+            self.sidebar,
+            text="Sistema Escuela",
+            font=("Arial", 13, "bold"),
+            text_color="#7EE2A8"
+        )
+
+        self.estado_conexion.pack(
+            side="bottom",
+            pady=10
+        )
+
+
+    def limpiar_area_visual(self):
+
+        for elemento in self.area.winfo_children():
+            elemento.destroy()
+
+
+    def encabezado_visual(self, titulo, descripcion):
+
+        ctk = self.ctk
+
+        self.limpiar_area_visual()
+
+        ctk.CTkLabel(
+            self.area,
+            text=titulo,
+            font=("Arial", 30, "bold"),
+            text_color=self.colores["texto"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=(25, 5)
+        )
+
+        ctk.CTkLabel(
+            self.area,
+            text=descripcion,
+            font=("Arial", 14),
+            text_color=self.colores["gris"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=(0, 25)
+        )
+
+
+    def tarjeta_visual(self, padre, titulo, valor, columna):
+
+        ctk = self.ctk
+
+        tarjeta = ctk.CTkFrame(
+            padre,
+            fg_color="#FFFFFF",
+            corner_radius=12,
+            border_width=1,
+            border_color=self.colores["borde"]
+        )
+
+        tarjeta.grid(
+            row=0,
+            column=columna,
+            sticky="nsew",
+            padx=7,
+            pady=10
+        )
+
+        ctk.CTkLabel(
+            tarjeta,
+            text=titulo,
+            font=("Arial", 14),
+            text_color=self.colores["gris"]
+        ).pack(pady=(20, 5))
+
+        ctk.CTkLabel(
+            tarjeta,
+            text=str(valor),
+            font=("Arial", 36, "bold"),
+            text_color=self.colores["verde"]
+        ).pack(pady=(0, 20))
+
+
+
+    def panel_principal_visual(self):
+
+        from collections import defaultdict
+
+        ctk = self.ctk
+
+        self.encabezado_visual(
+            "Panel principal",
+            "Resumen general de la gestión académica 2027"
+        )
+
+        try:
+
+            datos = self.leer_carga_academica_bd()
+
+            self.estado_conexion.configure(
+                text="● Sistema activo",
+                text_color="#7EE2A8"
+            )
+
+        except Exception as error:
+
+            self.estado_conexion.configure(
+                text="● Sistema no disponible",
+                text_color="#FF9999"
+            )
+
+            self.messagebox.showerror(
+                "Error de lectura",
+                str(error),
+                parent=self.ventana
+            )
+
+            return
+
+        # ====================================================
+        # INDICADORES ACADEMICOS REALES
+        # ====================================================
+
+        docentes = {
+            x["docente"].casefold()
+            for x in datos
+        }
+
+        materias = {
+            x["materia"].casefold()
+            for x in datos
+        }
+
+        total_registros = len(datos)
+
+        total_horas = sum(
+            x["horas"] for x in datos
+        )
+
+        tarjetas = ctk.CTkFrame(
+            self.area,
+            fg_color="transparent"
+        )
+
+        tarjetas.pack(fill="x", padx=18)
+
+        for columna in range(4):
+
+            tarjetas.grid_columnconfigure(
+                columna,
+                weight=1
+            )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Docentes / referencias",
+            len(docentes),
+            0
+        )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Asignaturas",
+            len(materias),
+            1
+        )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Registros académicos",
+            total_registros,
+            2
+        )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Horas clase",
+            total_horas,
+            3
+        )
+
+        # ====================================================
+        # CARGA SEMANAL POR DOCENTE
+        # ====================================================
+
+        ctk.CTkLabel(
+            self.area,
+            text="Carga académica docente",
+            font=("Arial", 22, "bold"),
+            text_color=self.colores["texto"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=(25, 10)
+        )
+
+        resumen = defaultdict(
+            lambda: [0, 0]
+        )
+
+        nombres = {}
+
+        for dato in datos:
+
+            clave = dato["docente"].casefold()
+
+            nombres.setdefault(
+                clave,
+                dato["docente"]
+            )
+
+            jornada = dato["jornada"].upper()
+
+            if jornada == "MATUTINA":
+
+                resumen[clave][0] += dato["horas"]
+
+            elif jornada == "VESPERTINA":
+
+                resumen[clave][1] += dato["horas"]
+
+        filas = []
+
+        for clave, horas in sorted(resumen.items()):
+
+            matutina, vespertina = horas
+
+            total = matutina + vespertina
+
+            filas.append((
+                nombres[clave],
+                matutina,
+                vespertina,
+                total
+            ))
+
+        if datos:
+
+            self.tabla_visual(
+                (
+                    "Docente / referencia",
+                    "Matutina",
+                    "Vespertina",
+                    "Total semanal"
+                ),
+                filas
+            )
+
+        else:
+
+            ctk.CTkLabel(
+                self.area,
+                text="Todavía no existe carga académica importada.",
+                font=("Arial", 15)
+            ).pack(pady=30)
+
+        # ====================================================
+        # INFORMACION DEL PERIODO
+        # ====================================================
+
+        ctk.CTkLabel(
+            self.area,
+            text="Periodo académico 2027 | Carga semanal requerida",
+            font=("Arial", 13),
+            text_color=self.colores["gris"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=10
+        )
+
+        ctk.CTkLabel(
+            self.area,
+            text=f"Borrador: {len(self.borrador)} clases pendientes",
+            font=("Arial", 14),
+            text_color=self.colores["gris"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=10
+        )
+
+        ctk.CTkButton(
+            self.area,
+            text="Actualizar información",
+            command=self.panel_principal_visual,
+            fg_color=self.colores["verde"],
+            height=40
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=10
+        )
+
+        ctk.CTkButton(
+            self.area,
+            text="Consultar carga académica",
+            command=self.carga_academica_visual,
+            fg_color=self.colores["verde"],
+            height=40
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=10
+        )
+
+
+    def tabla_visual(self, columnas, filas):
+
+        from tkinter import ttk
+
+        ctk = self.ctk
+
+        marco = ctk.CTkFrame(
+            self.area,
+            fg_color="#FFFFFF",
+            corner_radius=10
+        )
+
+        marco.pack(
+            fill="x",
+            padx=25,
+            pady=10
+        )
+
+        estilo = ttk.Style(self.ventana)
+        estilo.theme_use("clam")
+
+        estilo.configure(
+            "AsignaDoc.Treeview",
+            background="#FFFFFF",
+            foreground="#15334C",
+            fieldbackground="#FFFFFF",
+            rowheight=36,
+            font=("Arial", 12)
+        )
+
+        estilo.configure(
+            "AsignaDoc.Treeview.Heading",
+            background="#15334C",
+            foreground="#FFFFFF",
+            font=("Arial", 12, "bold")
+        )
+
+        estilo.map(
+            "AsignaDoc.Treeview",
+            background=[("selected", "#087F79")],
+            foreground=[("selected", "#FFFFFF")]
+        )
+
+        datos = [
+            tuple(str(x) for x in fila)
+            for fila in filas
+        ]
+
+        buscador = ctk.CTkEntry(
+            marco,
+            placeholder_text="Buscar en la tabla..."
+        )
+
+        buscador.pack(
+            fill="x",
+            padx=10,
+            pady=10
+        )
+
+        contenedor = ctk.CTkFrame(
+            marco,
+            fg_color="#FFFFFF"
+        )
+
+        contenedor.pack(fill="both", expand=True)
+
+        tabla_grafica = ttk.Treeview(
+            contenedor,
+            columns=columnas,
+            show="headings",
+            style="AsignaDoc.Treeview",
+            height=12
+        )
+
+        for columna in columnas:
+
+            tabla_grafica.heading(
+                columna,
+                text=columna
+            )
+
+            tabla_grafica.column(
+                columna,
+                width=180,
+                anchor="w",
+                stretch=True
+            )
+
+        tabla_grafica.tag_configure(
+            "par",
+            background="#FFFFFF"
+        )
+
+        tabla_grafica.tag_configure(
+            "impar",
+            background="#EBF5F5"
+        )
+
+        def cargar_filas(evento=None):
+
+            filtro = buscador.get().strip().lower()
+
+            tabla_grafica.delete(
+                *tabla_grafica.get_children()
+            )
+
+            visibles = [
+                fila for fila in datos
+                if filtro in " ".join(fila).lower()
+            ]
+
+            for numero, fila in enumerate(visibles):
+
+                tabla_grafica.insert(
+                    "",
+                    "end",
+                    values=fila,
+                    tags=(
+                        "par" if numero % 2 == 0
+                        else "impar",
+                    )
+                )
+
+        buscador.bind("<KeyRelease>", cargar_filas)
+
+        vertical = ttk.Scrollbar(
+            contenedor,
+            orient="vertical",
+            command=tabla_grafica.yview
+        )
+
+        horizontal = ttk.Scrollbar(
+            contenedor,
+            orient="horizontal",
+            command=tabla_grafica.xview
+        )
+
+        tabla_grafica.configure(
+            yscrollcommand=vertical.set,
+            xscrollcommand=horizontal.set
+        )
+
+        horizontal.pack(side="bottom", fill="x")
+        vertical.pack(side="right", fill="y")
+
+        tabla_grafica.pack(
+            fill="both",
+            expand=True
+        )
+
+        cargar_filas()
+
+
+    def menu_visual(self, encabezado, acciones, principal=False):
+
+        ctk = self.ctk
+
+        self.encabezado_visual(
+            encabezado,
+            "Seleccione la operación que desea realizar"
+        )
+
+        panel = ctk.CTkFrame(
+            self.area,
+            fg_color="#FFFFFF",
+            corner_radius=12
+        )
+
+        panel.pack(
+            fill="x",
+            padx=25,
+            pady=10
+        )
+
+        for texto, accion in acciones:
+
+            ctk.CTkButton(
+                panel,
+                text=texto,
+                command=lambda t=texto, a=accion:
+                    self.ejecutar_visual(t, a),
+                height=48,
+                anchor="w",
+                fg_color=self.colores["verde"],
+                hover_color="#056660",
+                font=("Arial", 14)
+            ).pack(
+                fill="x",
+                padx=20,
+                pady=8
+            )
+
+
+    def mostrar_resultado_visual(self, texto):
+
+        if not texto.strip():
+            return
+
+        caja = self.ctk.CTkTextbox(
+            self.area,
+            height=150,
+            fg_color="#FFFFFF",
+            text_color="#15334C",
+            font=("Arial", 14),
+            wrap="word",
+            border_width=1,
+            border_color="#DCE5E8"
+        )
+
+        caja.pack(
+            fill="x",
+            padx=25,
+            pady=10
+        )
+
+        caja.insert("1.0", texto)
+        caja.configure(state="disabled")
+
+
+    def ejecutar_visual(self, titulo_accion, accion):
+
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from io import StringIO
+        from tkinter import simpledialog
+
+        ctk = self.ctk
+
+        self.encabezado_visual(
+            titulo_accion,
+            "Sistema de gestión académica"
+        )
+
+        salida = StringIO()
+
+        def mostrar_salida():
+
+            texto = salida.getvalue()
+
+            salida.seek(0)
+            salida.truncate(0)
+
+            self.mostrar_resultado_visual(texto)
+
+        def entrada_visual(pregunta=""):
+
+            contexto = salida.getvalue()
+
+            mostrar_salida()
+
+            mensaje = (
+                contexto[-3000:] + "\\n\\n" + pregunta
+                if contexto.strip()
+                else pregunta
+            )
+
+            respuesta = simpledialog.askstring(
+                "AsignaDoc",
+                mensaje,
+                parent=self.ventana
+            )
+
+            if respuesta is None:
+                raise Cancelar
+
+            return respuesta
+
+        def confirmar_visual(pregunta):
+
+            mostrar_salida()
+
+            return self.messagebox.askyesno(
+                "Confirmar operación",
+                pregunta,
+                parent=self.ventana
+            )
+
+        def elegir_visual(campo, opciones):
+
+            mostrar_salida()
+
+            if not opciones:
+                raise ValueError(f"No hay opciones para {campo}.")
+
+            ventana = ctk.CTkToplevel(self.ventana)
+            ventana.title(campo)
+            ventana.geometry("650x500")
+            ventana.transient(self.ventana)
+
+            resultado = {"valor": None}
+
+            ctk.CTkLabel(
+                ventana,
+                text=campo,
+                font=("Arial", 22, "bold")
+            ).pack(pady=15)
+
+            buscador = ctk.CTkEntry(
+                ventana,
+                placeholder_text="Buscar..."
+            )
+
+            buscador.pack(
+                fill="x",
+                padx=20,
+                pady=5
+            )
+
+            lista = ctk.CTkScrollableFrame(ventana)
+
+            lista.pack(
+                fill="both",
+                expand=True,
+                padx=20,
+                pady=10
+            )
+
+            def seleccionar(clave):
+
+                resultado["valor"] = clave
+                ventana.destroy()
+
+            def cargar_opciones(evento=None):
+
+                for elemento in lista.winfo_children():
+                    elemento.destroy()
+
+                filtro = buscador.get().lower().strip()
+
+                for clave, etiqueta in sorted(opciones.items()):
+
+                    texto = f"{clave} · {etiqueta}"
+
+                    if filtro not in texto.lower():
+                        continue
+
+                    ctk.CTkButton(
+                        lista,
+                        text=texto,
+                        anchor="w",
+                        height=40,
+                        fg_color=self.colores["verde"],
+                        command=lambda c=clave: seleccionar(c)
+                    ).pack(
+                        fill="x",
+                        padx=5,
+                        pady=4
+                    )
+
+            buscador.bind("<KeyRelease>", cargar_opciones)
+
+            cargar_opciones()
+
+            ctk.CTkButton(
+                ventana,
+                text="Cancelar",
+                fg_color="#B94B4B",
+                command=ventana.destroy
+            ).pack(pady=15)
+
+            ventana.wait_visibility()
+            ventana.grab_set()
+
+            self.ventana.wait_window(ventana)
+
+            if resultado["valor"] is None:
+                raise Cancelar
+
+            return resultado["valor"]
+
+        def mostrar_tabla(columnas, filas):
+
+            mostrar_salida()
+
+            self.tabla_visual(columnas, filas)
+
+        try:
+
+            with redirect_stdout(salida):
+
+                with patch(
+                    "builtins.input",
+                    entrada_visual
+                ), patch.dict(
+                    globals(),
+                    {
+                        "tabla": mostrar_tabla,
+                        "elegir": elegir_visual,
+                        "confirmar": confirmar_visual
+                    }
+                ):
+
+                    accion()
+
+        except Cancelar:
+
+            self.mostrar_resultado_visual(
+                "Operación cancelada."
+            )
+
+        except Exception as error:
+
+            self.messagebox.showerror(
+                "Error de operación",
+                mensaje_error(error),
+                parent=self.ventana
+            )
+
+        finally:
+
+            mostrar_salida()
+
+        ctk.CTkButton(
+            self.area,
+            text="Volver al panel principal",
+            command=self.panel_principal_visual,
+            fg_color=self.colores["verde"],
+            height=40
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=20
+        )
+
+
+    def cerrar_interfaz(self):
+
+        if self.borrador:
+
+            respuesta = self.messagebox.askyesno(
+                "Clases pendientes",
+                (
+                    f"Tienes {len(self.borrador)} "
+                    "clases sin guardar. "
+                    "¿Deseas salir y descartarlas?"
+                ),
+                parent=self.ventana
+            )
+
+            if not respuesta:
+                return
+
+        self.ventana.destroy()
+
+
+
+    # ========================================================
+    # CARGA ACADEMICA - ASIGNADOC
+    # ========================================================
+
+    def leer_excel_academico(self, archivo):
+
+        from openpyxl import load_workbook
+
+        libro = load_workbook(
+            archivo,
+            read_only=True,
+            data_only=True
+        )
+
+        try:
+
+            hoja = libro["Sheet1"]
+
+            encabezados = next(
+                hoja.iter_rows(
+                    min_row=4,
+                    max_row=4,
+                    max_col=9,
+                    values_only=True
+                )
+            )
+
+            esperados = (
+                "no",
+                "docente",
+                "espacio curricular",
+                "horas",
+                "grado",
+                "modalidad",
+                "sección",
+                "jornada",
+                "area"
+            )
+
+            actuales = tuple(
+                str(x or "").strip().casefold()
+                for x in encabezados
+            )
+
+            if actuales != esperados:
+
+                raise ValueError(
+                    "El Excel no tiene la estructura académica esperada."
+                )
+
+            datos = []
+
+            for numero, fila in enumerate(
+                hoja.iter_rows(
+                    min_row=5,
+                    max_col=9,
+                    values_only=True
+                ),
+                start=5
+            ):
+
+                if not any(
+                    x is not None for x in fila
+                ):
+                    continue
+
+                referencia, docente, materia, horas, grado, modalidad, seccion, jornada, area = fila
+
+                if not docente or not materia:
+
+                    raise ValueError(
+                        f"Información incompleta en la fila {numero}."
+                    )
+
+                if isinstance(horas, bool) or not isinstance(horas, (int, float)):
+
+                    raise ValueError(
+                        f"Horas inválidas en la fila {numero}."
+                    )
+
+                if horas <= 0 or horas != int(horas):
+
+                    raise ValueError(
+                        f"Horas inválidas en la fila {numero}."
+                    )
+
+                turno = str(jornada or "").strip().title()
+
+                if turno not in ("Matutina", "Vespertina"):
+
+                    raise ValueError(
+                        f"Jornada inválida en la fila {numero}."
+                    )
+
+                datos.append({
+                    "fila": numero,
+                    "referencia": referencia,
+                    "docente": str(docente).strip(),
+                    "materia": str(materia).strip(),
+                    "horas": int(horas),
+                    "grado": str(grado or "").strip(),
+                    "modalidad": str(modalidad or "").strip(),
+                    "seccion": str(seccion or "").strip(),
+                    "jornada": turno,
+                    "area": str(area or "").strip()
+                })
+
+            if not datos:
+
+                raise ValueError(
+                    "El archivo no contiene cargas académicas."
+                )
+
+            return datos
+
+        finally:
+
+            libro.close()
+
+
+
+    # ========================================================
+    # INTEGRACION ACADEMICA CON ORACLE
+    # ========================================================
+
+    def conexion_academica(self):
+
+        import oracledb
+
+        # Reutilizar la conexión existente del repositorio.
+        for objeto in vars(self.repo).values():
+
+            if isinstance(objeto, oracledb.Connection):
+                return objeto
+
+        raise RuntimeError(
+            "No se encontró la conexión Oracle del repositorio."
+        )
+
+
+    def guardar_carga_academica(self, archivo, datos):
+
+        import hashlib
+        from pathlib import Path
+
+        archivo = Path(archivo)
+
+        if not datos:
+            raise ValueError(
+                "El archivo no contiene registros académicos."
+            )
+
+        huella = hashlib.sha256(
+            archivo.read_bytes()
+        ).hexdigest()
+
+        # Validar todos los registros antes de escribir.
+        for dato in datos:
+
+            fila = dato["fila"]
+
+            try:
+                grado = int(dato["grado"])
+            except (ValueError, TypeError):
+                raise ValueError(
+                    f"Grado inválido en la fila {fila}."
+                )
+
+            if grado not in range(7, 13):
+                raise ValueError(
+                    f"Grado fuera del rango permitido en fila {fila}."
+                )
+
+            for campo in (
+                "docente",
+                "materia",
+                "modalidad",
+                "seccion"
+            ):
+
+                if not str(dato.get(campo) or "").strip():
+
+                    raise ValueError(
+                        f"Campo {campo} vacío en fila {fila}."
+                    )
+
+            if dato["horas"] <= 0:
+
+                raise ValueError(
+                    f"Horas inválidas en fila {fila}."
+                )
+
+            if dato["jornada"].upper() not in (
+                "MATUTINA",
+                "VESPERTINA"
+            ):
+
+                raise ValueError(
+                    f"Jornada inválida en fila {fila}."
+                )
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion():
+
+            with conexion.cursor() as cursor:
+
+                # Buscar y bloquear el periodo académico.
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM periodos_academicos
+                    WHERE anio = :anio
+                    AND estado = 'ACTIVO'
+                    FOR UPDATE
+                    """,
+                    anio=2027
+                )
+
+                periodo = cursor.fetchone()
+
+                if periodo is None:
+
+                    raise ValueError(
+                        "No existe un periodo académico 2027 activo."
+                    )
+
+                periodo_id = periodo[0]
+
+                # Evitar archivos duplicados.
+                cursor.execute(
+                    """
+                    SELECT id, estado
+                    FROM importaciones_excel
+                    WHERE periodo_id = :periodo
+                    AND huella_archivo = :huella
+                    """,
+                    periodo=periodo_id,
+                    huella=huella
+                )
+
+                existente = cursor.fetchone()
+
+                if existente:
+
+                    if existente[1] == "IMPORTADO":
+
+                        raise ValueError(
+                            "Este archivo ya es la carga académica actual."
+                        )
+
+                    raise ValueError(
+                        "Este archivo ya existe en el historial."
+                    )
+
+                # Registrar la importación.
+                cursor.execute(
+                    """
+                    INSERT INTO importaciones_excel (
+                        periodo_id,
+                        nombre_archivo,
+                        huella_archivo,
+                        cantidad_registros,
+                        estado
+                    )
+                    VALUES (
+                        :periodo,
+                        :nombre,
+                        :huella,
+                        :cantidad,
+                        'PENDIENTE'
+                    )
+                    """,
+                    periodo=periodo_id,
+                    nombre=archivo.name,
+                    huella=huella,
+                    cantidad=len(datos)
+                )
+
+                cursor.execute(
+                    """
+                    SELECT id
+                    FROM importaciones_excel
+                    WHERE periodo_id = :periodo
+                    AND huella_archivo = :huella
+                    """,
+                    periodo=periodo_id,
+                    huella=huella
+                )
+
+                importacion_id = cursor.fetchone()[0]
+
+                # Obtener modalidades existentes.
+                cursor.execute(
+                    """
+                    SELECT id, nombre
+                    FROM modalidades
+                    """
+                )
+
+                modalidades = {
+                    nombre: identificador
+                    for identificador, nombre
+                    in cursor.fetchall()
+                }
+
+                registros = []
+
+                for dato in datos:
+
+                    modalidad = dato["modalidad"].strip()
+
+                    if modalidad not in modalidades:
+
+                        cursor.execute(
+                            """
+                            INSERT INTO modalidades (
+                                nombre,
+                                estado
+                            )
+                            VALUES (
+                                :nombre,
+                                'ACTIVO'
+                            )
+                            """,
+                            nombre=modalidad
+                        )
+
+                        cursor.execute(
+                            """
+                            SELECT id
+                            FROM modalidades
+                            WHERE nombre = :nombre
+                            """,
+                            nombre=modalidad
+                        )
+
+                        modalidades[modalidad] = (
+                            cursor.fetchone()[0]
+                        )
+
+                    referencia = dato.get("referencia")
+
+                    registros.append({
+
+                        "importacion": importacion_id,
+
+                        "fila": dato["fila"],
+
+                        "referencia": (
+                            str(referencia)
+                            if referencia is not None
+                            else None
+                        ),
+
+                        "docente": dato["docente"].strip(),
+
+                        "materia": dato["materia"].strip(),
+
+                        "horas": int(dato["horas"]),
+
+                        "grado": int(dato["grado"]),
+
+                        "modalidad": modalidades[modalidad],
+
+                        "seccion": dato["seccion"].strip(),
+
+                        "jornada": dato["jornada"].upper(),
+
+                        "area": dato.get("area") or None
+
+                    })
+
+                # Insertar todos los registros académicos.
+                cursor.executemany(
+                    """
+                    INSERT INTO carga_academica (
+                        importacion_id,
+                        fila_excel,
+                        referencia_excel,
+                        nombre_docente,
+                        espacio_curricular,
+                        horas_clase,
+                        grado,
+                        modalidad_id,
+                        seccion,
+                        jornada,
+                        area
+                    )
+                    VALUES (
+                        :importacion,
+                        :fila,
+                        :referencia,
+                        :docente,
+                        :materia,
+                        :horas,
+                        :grado,
+                        :modalidad,
+                        :seccion,
+                        :jornada,
+                        :area
+                    )
+                    """,
+                    registros
+                )
+
+                # Verificar la integridad de la importación.
+                cursor.execute(
+                    """
+                    SELECT COUNT(*),
+                           NVL(SUM(horas_clase), 0)
+                    FROM carga_academica
+                    WHERE importacion_id = :id
+                    """,
+                    id=importacion_id
+                )
+
+                cantidad, horas = cursor.fetchone()
+
+                if cantidad != len(datos):
+
+                    raise RuntimeError(
+                        "La cantidad de registros no coincide."
+                    )
+
+                if horas != sum(x["horas"] for x in datos):
+
+                    raise RuntimeError(
+                        "El total de horas no coincide."
+                    )
+
+                # Conservar las importaciones anteriores.
+                cursor.execute(
+                    """
+                    UPDATE importaciones_excel
+                    SET estado = 'REEMPLAZADO'
+                    WHERE periodo_id = :periodo
+                    AND estado = 'IMPORTADO'
+                    """,
+                    periodo=periodo_id
+                )
+
+                # Activar la nueva carga académica.
+                cursor.execute(
+                    """
+                    UPDATE importaciones_excel
+                    SET estado = 'IMPORTADO'
+                    WHERE id = :id
+                    """,
+                    id=importacion_id
+                )
+
+        return len(datos)
+
+
+    def leer_carga_academica_bd(self):
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        fila_excel,
+                        referencia_excel,
+                        nombre_docente,
+                        espacio_curricular,
+                        horas_clase,
+                        grado,
+                        modalidad,
+                        seccion,
+                        jornada,
+                        area
+                    FROM vw_carga_academica
+                    WHERE anio = :anio
+                    ORDER BY fila_excel
+                    """,
+                    anio=2027
+                )
+
+                filas = cursor.fetchall()
+
+        return [
+
+            {
+                "fila": fila[0],
+                "referencia": fila[1],
+                "docente": fila[2],
+                "materia": fila[3],
+                "horas": int(fila[4]),
+                "grado": str(fila[5]),
+                "modalidad": fila[6],
+                "seccion": fila[7],
+                "jornada": fila[8].title(),
+                "area": fila[9] or ""
+            }
+
+            for fila in filas
+        ]
+
+
+    def importar_excel_academico(self):
+
+        from tkinter import filedialog
+
+        archivo = filedialog.askopenfilename(
+            title="Seleccionar archivo académico",
+            filetypes=[
+                ("Archivos Excel", "*.xlsx")
+            ],
+            parent=self.ventana
+        )
+
+        if not archivo:
+            return
+
+        try:
+
+            datos = self.leer_excel_academico(archivo)
+
+            docentes = len({
+                x["docente"].casefold()
+                for x in datos
+            })
+
+            materias = len({
+                x["materia"].casefold()
+                for x in datos
+            })
+
+            horas = sum(
+                x["horas"] for x in datos
+            )
+
+            respuesta = self.messagebox.askyesno(
+                "Confirmar importación académica",
+                (
+                    "Periodo académico: 2027\\n\\n"
+                    f"Docentes / referencias: {docentes}\\n"
+                    f"Asignaturas: {materias}\\n"
+                    f"Registros: {len(datos)}\\n"
+                    f"Horas clase: {horas}\\n\\n"
+                    "Esta operación actualizará la carga académica "
+                    "vigente y conservará las importaciones anteriores.\\n\\n"
+                    "¿Deseas continuar?"
+                ),
+                parent=self.ventana
+            )
+
+            if not respuesta:
+                return
+
+            cantidad = self.guardar_carga_academica(
+                archivo,
+                datos
+            )
+
+            self.messagebox.showinfo(
+                "Importación completada",
+                (
+                    f"Se guardaron {cantidad} registros "
+                    "académicos correctamente.\\n\\n"
+                    "La información ya está almacenada "
+                    "en el sistema."
+                ),
+                parent=self.ventana
+            )
+
+            self.carga_academica_visual()
+
+        except Exception as error:
+
+            self.messagebox.showerror(
+                "Error de importación",
+                str(error),
+                parent=self.ventana
+            )
+
+
+    def carga_academica_visual(self):
+
+        from pathlib import Path
+        from collections import defaultdict
+
+        ctk = self.ctk
+
+        self.encabezado_visual(
+            "Carga académica",
+            "Distribución semanal de docentes y espacios curriculares"
+        )
+
+        ctk.CTkButton(
+            self.area,
+            text="Importar o actualizar Excel",
+            command=self.importar_excel_academico,
+            height=42,
+            fg_color=self.colores["verde"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=10
+        )
+
+
+        try:
+
+            datos = self.leer_carga_academica_bd()
+
+        except Exception as error:
+
+            self.messagebox.showerror(
+                "Error de lectura",
+                str(error),
+                parent=self.ventana
+            )
+
+            return
+
+        if not datos:
+
+            ctk.CTkLabel(
+                self.area,
+                text=(
+                    "Todavía no se ha importado "
+                    "la carga académica del periodo 2027."
+                ),
+                font=("Arial", 15)
+            ).pack(pady=30)
+
+            return
+
+        docentes = {
+            x["docente"].casefold()
+            for x in datos
+        }
+
+        materias = {
+            x["materia"].casefold()
+            for x in datos
+        }
+
+        total_horas = sum(
+            x["horas"] for x in datos
+        )
+
+        tarjetas = ctk.CTkFrame(
+            self.area,
+            fg_color="transparent"
+        )
+
+        tarjetas.pack(
+            fill="x",
+            padx=18,
+            pady=10
+        )
+
+        for i in range(4):
+
+            tarjetas.grid_columnconfigure(
+                i,
+                weight=1
+            )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Docentes / referencias",
+            len(docentes),
+            0
+        )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Asignaturas",
+            len(materias),
+            1
+        )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Registros",
+            len(datos),
+            2
+        )
+
+        self.tarjeta_visual(
+            tarjetas,
+            "Horas docentes",
+            total_horas,
+            3
+        )
+
+        filtros = ctk.CTkFrame(
+            self.area,
+            fg_color="#FFFFFF"
+        )
+
+        filtros.pack(
+            fill="x",
+            padx=25,
+            pady=15
+        )
+
+        ctk.CTkLabel(
+            filtros,
+            text="Jornada",
+            font=("Arial", 14, "bold")
+        ).pack(
+            side="left",
+            padx=15,
+            pady=15
+        )
+
+        jornada = ctk.StringVar(
+            value="Todas"
+        )
+
+        ctk.CTkLabel(
+            filtros,
+            text="Vista",
+            font=("Arial", 14, "bold")
+        ).pack(
+            side="right",
+            padx=15
+        )
+
+        vista = ctk.StringVar(
+            value="Por asignatura"
+        )
+
+        contenedor = ctk.CTkFrame(
+            self.area,
+            fg_color="transparent"
+        )
+
+        contenedor.pack(
+            fill="both",
+            expand=True
+        )
+
+        def actualizar(*args):
+
+            for widget in contenedor.winfo_children():
+
+                widget.destroy()
+
+            seleccion = jornada.get()
+
+            registros = [
+                x for x in datos
+                if seleccion == "Todas"
+                or x["jornada"] == seleccion
+            ]
+
+            area_original = self.area
+
+            self.area = contenedor
+
+            try:
+
+                if vista.get() == "Por docente":
+
+                    resumen = defaultdict(
+                        lambda: [0, 0]
+                    )
+
+                    nombres = {}
+
+                    for x in registros:
+
+                        clave = x["docente"].casefold()
+
+                        nombres.setdefault(
+                            clave,
+                            x["docente"]
+                        )
+
+                        indice = (
+                            0 if x["jornada"] == "Matutina"
+                            else 1
+                        )
+
+                        resumen[clave][indice] += x["horas"]
+
+                    filas = []
+
+                    for clave, horas in sorted(
+                        resumen.items()
+                    ):
+
+                        matutina, vespertina = horas
+
+                        total = matutina + vespertina
+
+                        if seleccion != "Todas":
+
+                            estado = "Vista parcial"
+
+                        elif total < 36:
+
+                            estado = "Menor a referencia"
+
+                        elif total == 36:
+
+                            estado = "Igual a referencia"
+
+                        else:
+
+                            estado = "Mayor a referencia"
+
+                        filas.append((
+                            nombres[clave],
+                            matutina,
+                            vespertina,
+                            total,
+                            estado
+                        ))
+
+                    self.tabla_visual(
+                        (
+                            "Docente",
+                            "Matutina",
+                            "Vespertina",
+                            "Total semanal",
+                            "Referencia 36 h"
+                        ),
+                        filas
+                    )
+
+                else:
+
+                    filas = [
+
+                        (
+                            x["docente"],
+                            x["materia"],
+                            x["horas"],
+                            x["grado"],
+                            x["modalidad"],
+                            x["seccion"],
+                            x["jornada"],
+                            x["area"]
+                        )
+
+                        for x in registros
+                    ]
+
+                    self.tabla_visual(
+                        (
+                            "Docente",
+                            "Asignatura",
+                            "Horas",
+                            "Grado",
+                            "Modalidad",
+                            "Sección",
+                            "Jornada",
+                            "Área"
+                        ),
+                        filas
+                    )
+
+            finally:
+
+                self.area = area_original
+
+        ctk.CTkOptionMenu(
+            filtros,
+            values=[
+                "Todas",
+                "Matutina",
+                "Vespertina"
+            ],
+            variable=jornada,
+            command=actualizar,
+            fg_color=self.colores["verde"]
+        ).pack(
+            side="left",
+            padx=10
+        )
+
+        ctk.CTkOptionMenu(
+            filtros,
+            values=[
+                "Por asignatura",
+                "Por docente"
+            ],
+            variable=vista,
+            command=actualizar,
+            fg_color=self.colores["verde"]
+        ).pack(
+            side="right",
+            padx=10
+        )
+
+        actualizar()
+
+        ctk.CTkLabel(
+            self.area,
+            text="Carga semanal requerida. No representa clases calendarizadas.",
+            font=("Arial", 13),
+            text_color=self.colores["gris"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=10
+        )
+
+
+    def menu(
+        self,
+        encabezado,
+        acciones,
+        principal=False
+    ):
+
+        while True:
+
+            titulo(encabezado)
+
+            if self.borrador:
+                print(
+                    f"Borrador · "
+                    f"{len(self.borrador)} clases sin guardar\n"
+                )
+
+            for n, (texto, _) in enumerate(acciones, 1):
+                print(f"  {n}. {texto}")
+
+            print(
+                "  0. Salir"
+                if principal
+                else "  0. Regresar"
+            )
+
+            opcion = input(
+                "\nSeleccione una opción > "
+            ).strip()
+
+            if opcion == "0":
+
+                if (
+                    principal
+                    and self.borrador
+                    and not confirmar(
+                        "¿Salir y descartar el borrador?"
+                    )
+                ):
+                    continue
+
+                return
+
+            if opcion not in {
+                str(i)
+                for i in range(1, len(acciones) + 1)
+            }:
+
+                print("Opción inválida.")
+                continue
+
+            texto, accion = acciones[int(opcion) - 1]
+
+            try:
+
+                if principal:
+                    accion()
+                    continue
+
+                titulo(texto)
+
+                accion()
+
+            except Cancelar:
+
+                print("Operación cancelada.")
+                continue
+
+            except (EOFError, KeyboardInterrupt):
+                raise
+
+            except Exception as error:
+
+                print(
+                    "No se completó la operación. "
+                    f"{mensaje_error(error)}"
+                )
+
+            input("\nPresione Enter para continuar...")
+
+
+    # ========================================================
+    # MENÚ PRINCIPAL
+    # ========================================================
+
+    def menu_principal(self):
+
+        self.menu(
+            "SISTEMA ESCUELA   /   MENÚ PRINCIPAL",
+
+            [
+                (
+                    "Consultar horarios y horas por docente",
+                    self.menu_horarios
+                ),
+                (
+                    "Programar clases y revisar el borrador",
+                    self.menu_clases
+                ),
+                (
+                    "Docentes y materias",
+                    self.menu_docentes
+                ),
+                (
+                    "Grupos, jornadas y bloques",
+                    self.menu_grupos
+                ),
+                (
+                    "Historial de validaciones",
+                    self.menu_historial
+                ),
+                (
+                    "Excel y archivos JSON",
+                    self.menu_archivos
+                )
+            ],
+
+            principal=True
+        )
+
+
+    # ========================================================
+    # 1. CONSULTAR HORARIOS
+    # ========================================================
+
+    def menu_horarios(self):
+
+        self.menu(
+            "HORARIOS GUARDADOS",
+
+            [
+                (
+                    "Ver horario semanal",
+                    self.ver_horario
+                ),
+                (
+                    "Filtrar por grupo",
+                    lambda: self.ver_horario("grupo")
+                ),
+                (
+                    "Filtrar por docente",
+                    lambda: self.ver_horario("docente")
+                ),
+                (
+                    "Filtrar por día",
+                    lambda: self.ver_horario("dia")
+                ),
+                (
+                    "Consultar carga semanal por docente",
+                    self.ver_carga
+                )
+            ]
+        )
+
+
+    def ver_horario(self, filtro=None):
+
+        h = leer_horario(self.repo)
+
+        clases = ordenar(h.asignaciones)
+
+        if filtro == "grupo":
+
+            grupo = elegir(
+                "Grupo",
+                opciones_grupos(h)
+            )
+
+            clases = [
+                a for a in clases
+                if a.grupo_id == grupo
+            ]
+
+        elif filtro == "docente":
+
+            docente = elegir(
+                "Docente",
+                opciones_docentes(h)
+            )
+
+            clases = [
+                a for a in clases
+                if a.docente_id == docente
+            ]
+
+        elif filtro == "dia":
+
+            dia = elegir("Día", DIAS)
+
+            clases = [
+                a for a in clases
+                if a.dia == dia
+            ]
+
+        tabla(
+            (
+                "Día",
+                "Horario",
+                "Grupo",
+                "Materia",
+                "Docente"
+            ),
+            [
+                detalle(h, a)
+                for a in clases
+            ]
+        )
+
+
+    def ver_carga(self):
+
+        h = leer_horario(self.repo)
+
+        print(
+            "Máximo semanal por docente · "
+            f"{hhmm(MAX_MINUTOS_SEMANA)} horas\n"
+        )
+
+        tabla(
+            (
+                "ID",
+                "Docente",
+                "Asignado",
+                "Disponible"
+            ),
+
+            [
+                (
+                    i,
+                    nom,
+                    hhmm(usado),
+                    hhmm(libre)
+                )
+                for i, nom, usado, libre
+                in carga_docentes(h)
+            ]
+        )
+
+
+    # ========================================================
+    # 2. PROGRAMACIÓN DE CLASES
+    # ========================================================
+
+    def menu_clases(self):
+
+        self.menu(
+            "PROGRAMACIÓN DE CLASES   /   BORRADOR",
+
+            [
+                (
+                    "Agregar una clase",
+                    self.agregar_clase
+                ),
+                (
+                    "Ver y validar sin guardar",
+                    self.revisar
+                ),
+                (
+                    "Corregir una fila",
+                    lambda: self.editar_fila(True)
+                ),
+                (
+                    "Quitar una fila del borrador",
+                    lambda: self.editar_fila(False)
+                ),
+                (
+                    "Guardar en la base de datos",
+                    self.guardar
+                ),
+                (
+                    "Vaciar el borrador",
+                    self.vaciar
+                )
+            ]
+        )
+
+
+    def pedir_clase(self):
+
+        h = leer_horario(self.repo)
+
+        grupo = elegir(
+            "Grupo",
+            opciones_grupos(h)
+        )
+
+        jornada = h.grupos[grupo].jornada_id
+
+        bloques = sorted(
+            (
+                b for b in h.bloques
+                if b.jornada_id == jornada
+            ),
+            key=lambda b: (
+                b.inicio_min,
+                b.fin_min
+            )
+        )
+
+        if not bloques:
+            raise ValueError(
+                "Agregue un bloque a la jornada "
+                "en el menú 4."
+            )
+
+        materia = elegir(
+            "Materia",
+            h.materias
+        )
+
+        docentes = {
+            i: d.nombre
+            for i, d in h.docentes.items()
+            if materia in d.especialidades
+        }
+
+        if not docentes:
+            raise ValueError(
+                "Asigne esta especialidad a un docente "
+                "en el menú 3."
+            )
+
+        docente = elegir(
+            "Docente con esa especialidad",
+            docentes
+        )
+
+        dia = elegir(
+            "Día de la semana",
+            DIAS
+        )
+
+        print(
+            etiqueta_jornada(
+                h.jornadas[jornada]
+            )
+        )
+
+        numero = elegir(
+            "Bloque de clase",
+            dict(enumerate(bloques, 1))
+        )
+
+        clase = Asignacion(
+            docente,
+            materia,
+            grupo,
+            dia,
+            bloques[numero - 1]
+        )
+
+        print(
+            "\n" + " · ".join(
+                detalle(h, clase)
+            )
+        )
+
+        return clase
+
+
+    def agregar_clase(self):
+
+        self.borrador.append(
+            self.pedir_clase()
+        )
+
+        print(
+            "Clase agregada al borrador. "
+            "Use la opción 5 para guardarla."
+        )
+
+
+    def mostrar_borrador(self):
+
+        if not self.borrador:
+            raise ValueError(
+                "El borrador está vacío. "
+                "Agregue una clase o importe un JSON."
+            )
+
+        h = leer_horario(self.repo)
+
+        filas = []
+
+        for n, a in enumerate(self.borrador, 1):
+
+            try:
+
+                filas.append(
+                    (n, *detalle(h, a))
+                )
+
+            except KeyError:
+
+                filas.append(
+                    (
+                        n,
+                        f"Día {a.dia}",
+                        str(a.bloque),
+                        f"ID {a.grupo_id}",
+                        f"ID {a.materia_id}",
+                        f"ID {a.docente_id}"
+                    )
+                )
+
+        tabla(
+            (
+                "Fila",
+                "Día",
+                "Horario",
+                "Grupo",
+                "Materia",
+                "Docente"
+            ),
+            filas
+        )
+
+
+    def revisar(self):
+
+        self.mostrar_borrador()
+
+        resultado = self.servicio.validar_lote(
+            self.borrador
+        )
+
+        if resultado.aceptado:
+
+            print(
+                "Validación correcta · "
+                f"{resultado.cantidad} clases "
+                "pendientes de guardar."
+            )
+
+        else:
+
+            for error in resultado.errores:
+                print(f"  • {error}")
+
+            print(
+                "Corrija las filas indicadas. "
+                "El borrador se conserva."
+            )
+
+        return resultado.aceptado
+
+
+    def editar_fila(self, corregir):
+
+        self.mostrar_borrador()
+
+        indice = elegir(
+            "Fila",
+            {
+                i: f"Fila {i}"
+                for i in range(
+                    1,
+                    len(self.borrador) + 1
+                )
+            }
+        ) - 1
+
+        if corregir:
+
+            nueva = self.pedir_clase()
+
+            if confirmar(
+                "¿Reemplazar esta fila del borrador?"
+            ):
+
+                self.borrador[indice] = nueva
+
+                print(
+                    "Fila actualizada en el borrador."
+                )
+
+        elif confirmar(
+            "¿Quitar esta fila del borrador?"
+        ):
+
+            self.borrador.pop(indice)
+
+            print("Fila retirada del borrador.")
+
+
+    def vaciar(self):
+
+        if self.borrador and confirmar(
+            "¿Descartar todas las clases del borrador?"
+        ):
+
+            self.borrador.clear()
+
+        print(
+            f"Clases pendientes · {len(self.borrador)}"
+        )
+
+
+    def guardar(self):
+
+        if not self.revisar():
+            return
+
+        if not confirmar(
+            "¿Guardar todas estas clases y su auditoría?"
+        ):
+
+            print(
+                "El borrador se conserva sin guardar."
+            )
+
+            return
+
+        resultado = self.servicio.guardar_lote(
+            self.borrador
+        )
+
+        if resultado.aceptado:
+
+            self.borrador.clear()
+
+            print(
+                f"Lote {resultado.auditoria_id} guardado · "
+                f"{resultado.cantidad} clases."
+            )
+
+        else:
+
+            print(
+                f"Lote {resultado.auditoria_id} rechazado. "
+                "Se conservó el borrador."
+            )
+
+            print(
+                *resultado.errores,
+                sep="\n"
+            )
+
+
+    # ========================================================
+    # REGISTRO GENERAL DE CATÁLOGOS
+    # ========================================================
+
+    def registrar(
+        self,
+        resumen,
+        operacion,
+        *args
+    ):
+
+        print(resumen)
+
+        if not confirmar(
+            "¿Guardar en la base de datos?"
+        ):
+            return
+
+        with self.repo.transaccion():
+
+            clave = operacion(*args)
+
+        print(
+            "Registro guardado."
+            if clave is None
+            else f"Registro guardado con ID {clave}."
+        )
+
+
+    # ========================================================
+    # 3. DOCENTES Y MATERIAS
+    # ========================================================
+
+    def menu_docentes(self):
+
+        self.menu(
+            "DOCENTES Y MATERIAS",
+
+            [
+                (
+                    "Consultar docentes y especialidades",
+                    self.listar_docentes
+                ),
+                (
+                    "Consultar materias",
+                    self.listar_materias
+                ),
+                (
+                    "Registrar una materia",
+                    self.crear_materia
+                ),
+                (
+                    "Registrar un docente",
+                    self.crear_docente
+                ),
+                (
+                    "Agregar especialidad a un docente",
+                    self.agregar_especialidad
+                )
+            ]
+        )
+
+
+    def listar_docentes(self):
+
+        h = leer_horario(self.repo)
+
+        tabla(
+            (
+                "ID",
+                "Docente y especialidades"
+            ),
+            sorted(
+                opciones_docentes(h).items()
+            )
+        )
+
+
+    def listar_materias(self):
+
+        tabla(
+            (
+                "ID",
+                "Materia"
+            ),
+            sorted(
+                leer_horario(self.repo).materias.items()
+            )
+        )
+
+
+    def crear_materia(self):
+
+        materia = nombre(
+            "Nombre de la materia (0 para cancelar)"
+        )
+
+        self.registrar(
+            materia,
+            self.repo.crear_materia,
+            materia
+        )
+
+
+    def crear_docente(self):
+
+        materias = leer_horario(
+            self.repo
+        ).materias
+
+        if not materias:
+            raise ValueError(
+                "Registre primero una materia."
+            )
+
+        docente = nombre(
+            "Nombre del docente (0 para cancelar)"
+        )
+
+        tabla(
+            ("ID", "Materia"),
+            sorted(materias.items())
+        )
+
+        while True:
+
+            valores = pedir(
+                "ID de las materias separados por comas "
+                "(0 para cancelar)"
+            ).split(",")
+
+            try:
+
+                ids = sorted(
+                    {
+                        int(i.strip())
+                        for i in valores
+                    }
+                )
+
+                if set(ids) <= materias.keys():
+                    break
+
+            except ValueError:
+                pass
+
+            print(
+                "Use solo los números que aparecen "
+                "en la lista."
+            )
+
+        resumen = (
+            f"{docente} · "
+            + ", ".join(
+                materias[i] for i in ids
+            )
+        )
+
+        self.registrar(
+            resumen,
+            self.repo.crear_docente,
+            docente,
+            ids
+        )
+
+
+    def agregar_especialidad(self):
+
+        h = leer_horario(self.repo)
+
+        i = elegir(
+            "Docente",
+            opciones_docentes(h)
+        )
+
+        docente = h.docentes[i]
+
+        opciones = {
+            n: m
+            for n, m in h.materias.items()
+            if n not in docente.especialidades
+        }
+
+        if not opciones:
+
+            print(
+                "No quedan materias por asignar "
+                "a este docente."
+            )
+
+            return
+
+        m = elegir(
+            "Nueva especialidad",
+            opciones
+        )
+
+        self.registrar(
+            f"{docente.nombre} · {opciones[m]}",
+            self.repo.agregar_especialidad,
+            i,
+            m
+        )
+
+
+    # ========================================================
+    # 4. GRUPOS, JORNADAS Y BLOQUES
+    # ========================================================
+
+    def menu_grupos(self):
+
+        self.menu(
+            "GRUPOS, JORNADAS Y BLOQUES",
+
+            [
+                (
+                    "Consultar grupos",
+                    self.listar_grupos
+                ),
+                (
+                    "Consultar jornadas, recesos y bloques",
+                    self.listar_jornadas
+                ),
+                (
+                    "Registrar un grupo",
+                    self.crear_grupo
+                ),
+                (
+                    "Registrar una jornada",
+                    self.crear_jornada
+                ),
+                (
+                    "Registrar un bloque de clase",
+                    self.crear_bloque
+                )
+            ]
+        )
+
+
+    def listar_grupos(self):
+
+        tabla(
+            (
+                "ID",
+                "Grupo y jornada"
+            ),
+            sorted(
+                opciones_grupos(
+                    leer_horario(self.repo)
+                ).items()
+            )
+        )
+
+
+    def listar_jornadas(self):
+
+        h = leer_horario(self.repo)
+
+        if not h.jornadas:
+            print("No hay jornadas registradas.")
+
+        for i, j in sorted(h.jornadas.items()):
+
+            print(
+                f"\n{i}. {etiqueta_jornada(j)}"
+            )
+
+            bloques = sorted(
+                (
+                    b for b in h.bloques
+                    if b.jornada_id == i
+                ),
+
+                key=lambda b: (
+                    b.inicio_min,
+                    b.fin_min
+                )
+            )
+
+            print(
+                "   " + (
+                    "   ".join(map(str, bloques))
+                    or "Sin bloques."
+                )
+            )
+
+
+    def elegir_jornada(self):
+
+        h = leer_horario(self.repo)
+
+        i = elegir(
+            "Jornada",
+
+            {
+                n: etiqueta_jornada(j)
+                for n, j in h.jornadas.items()
+            }
+        )
+
+        return i, h.jornadas[i]
+
+
+    def crear_grupo(self):
+
+        i, jornada = self.elegir_jornada()
+
+        grupo = Grupo(
+            nombre(
+                "Nombre del grupo (0 para cancelar)"
+            ),
+            i
+        )
+
+        self.registrar(
+            f"{grupo.nombre} · {jornada.turno}",
+            self.repo.crear_grupo,
+            grupo
+        )
+
+
+    def crear_jornada(self):
+
+        usadas = {
+            j.turno
+            for j in leer_horario(
+                self.repo
+            ).jornadas.values()
+        }
+
+        disponibles = [
+            turno
+            for turno in TURNOS
+            if turno not in usadas
+        ]
+
+        if not disponibles:
+
+            print(
+                "Ya están registradas las dos jornadas. "
+                "Puede agregarles bloques."
+            )
+
+            return
+
+        turnos = dict(
+            enumerate(disponibles, 1)
+        )
+
+        turno = turnos[
+            elegir("Turno", turnos)
+        ]
+
+        j = JornadaConfig(
+            turno,
+            leer_hora("Inicio"),
+            leer_hora("Fin", final=True),
+            leer_hora("Inicio del receso")
+        )
+
+        self.registrar(
+            etiqueta_jornada(j),
+            self.repo.crear_jornada,
+            j
+        )
+
+
+    def crear_bloque(self):
+
+        i, j = self.elegir_jornada()
+
+        bloque = Bloque(
+            i,
+            leer_hora("Inicio"),
+            leer_hora("Fin", final=True)
+        )
+
+        self.registrar(
+            f"{j.turno} · {bloque}",
+            self.repo.crear_bloque,
+            bloque
+        )
+
+
+    # ========================================================
+    # 5. HISTORIAL DE VALIDACIONES
+    # ========================================================
+
+    def menu_historial(self):
+
+        self.menu(
+            "HISTORIAL DE VALIDACIONES",
+
+            [
+                (
+                    "Consultar todos los lotes",
+                    self.historial
+                ),
+                (
+                    "Ver un lote y sus clases o motivos de rechazo",
+                    lambda: self.historial(True)
+                )
+            ]
+        )
+
+
+    def historial(self, ampliar=False):
+
+        with self.repo.transaccion(escritura=False):
+
+            lotes = self.repo.listar_validaciones()
+
+        filas = {
+
+            v.auditoria_id: (
+
+                v.fecha_utc.strftime(
+                    "%Y-%m-%d %H:%M"
+                ),
+
+                "Aceptado"
+                if v.aceptado
+                else "Rechazado",
+
+                v.cantidad
+            )
+
+            for v in lotes
+        }
+
+        if not ampliar or not lotes:
+
+            tabla(
+                (
+                    "Lote",
+                    "Fecha UTC",
+                    "Estado",
+                    "Propuestas"
+                ),
+
+                [
+                    (i, *f)
+                    for i, f in filas.items()
+                ]
+            )
+
+            return
+
+        i = elegir(
+            "Lote · Fecha UTC",
+
+            {
+                n: f"{f[0]} · {f[1]}"
+                for n, f in filas.items()
+            }
+        )
+
+        lote = next(
+            v for v in lotes
+            if v.auditoria_id == i
+        )
+
+        if lote.errores:
+
+            print(
+                *lote.errores,
+                sep="\n"
+            )
+
+        else:
+
+            h = leer_horario(self.repo)
+
+            with self.repo.transaccion(
+                escritura=False
+            ):
+
+                clases = self.repo.listar_asignaciones(i)
+
+            tabla(
+                (
+                    "Día",
+                    "Horario",
+                    "Grupo",
+                    "Materia",
+                    "Docente"
+                ),
+
+                [
+                    detalle(h, a)
+                    for a in clases
+                ]
+            )
+
+
+    # ========================================================
+    # 6. ARCHIVOS EXCEL Y JSON
+    # ========================================================
+
+    def menu_archivos(self):
+
+        self.menu(
+            "EXCEL Y ARCHIVOS JSON",
+
+            [
+                (
+                    "Exportar horario guardado a Excel",
+                    self.exportar_excel
+                ),
+                (
+                    "Exportar horario guardado a JSON",
+                    lambda: self.exportar_json(False)
+                ),
+                (
+                    "Guardar el borrador como JSON",
+                    lambda: self.exportar_json(True)
+                ),
+                (
+                    "Importar JSON al borrador",
+                    self.importar_json
+                )
+            ]
+        )
+
+
+    def exportar_excel(self):
+
+        datos = libro_excel(
+            leer_horario(self.repo)
+        )
+
+        guardar_archivo(
+            datos,
+            "horario",
+            ".xlsx"
+        )
+
+
+    def exportar_json(self, borrador):
+
+        if borrador and not self.borrador:
+            raise ValueError(
+                "El borrador está vacío."
+            )
+
+        clases = (
+            self.borrador
+            if borrador
+            else ordenar(
+                leer_horario(
+                    self.repo
+                ).asignaciones
+            )
+        )
+
+        texto = json.dumps(
+            [
+                asdict(a)
+                for a in clases
+            ],
+            indent=2,
+            ensure_ascii=False
+        )
+
+        guardar_archivo(
+            (texto + "\n").encode(),
+            "borrador" if borrador else "horario",
+            ".json"
+        )
+
+
+    def importar_json(self):
+
+        ruta = Path(
+            pedir(
+                "Ruta del archivo JSON (0 para cancelar)"
+            )
+        ).expanduser()
+
+        if not ruta.is_absolute():
+            ruta = RAIZ / ruta
+
+        if ruta.suffix.lower() != ".json":
+            raise ValueError(
+                "Indique un archivo .json."
+            )
+
+        nuevas = leer_json(ruta)
+
+        if not nuevas:
+
+            print(
+                "El archivo no tiene clases. "
+                "El borrador se conserva."
+            )
+
+            return
+
+        if confirmar(
+            f"¿Agregar {len(nuevas)} clases "
+            "al borrador actual?"
+        ):
+
+            self.borrador.extend(nuevas)
+
+            self.revisar()
+
+            print(
+                "Regrese al menú principal "
+                "y elija 2 para editar o guardar."
+            )
+
+
+# ============================================================
+# FUNCIÓN PRINCIPAL
+# ============================================================
+
+def main() -> int:
+
+    repo = None
+
+    try:
+
+        repo = conectar()
+
+        sistema = SistemaEscuelaConsola(repo)
+
+        if "--consola" in sys.argv:
+            sistema.menu_principal()
+        else:
+            sistema.iniciar_interfaz()
+
+        return 0
+
+    except (EOFError, KeyboardInterrupt):
+
+        print(
+            "\nSesión interrumpida. "
+            "Las clases pendientes se descartaron."
+        )
+
+        return 130
+
+    except Exception as error:
+
+        print(
+            mensaje_error(error),
+            file=sys.stderr
+        )
+
+        return 1
+
+    finally:
+
+        if repo is not None:
+
+            repo.cerrar()
+
+            print("Conexión cerrada.")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
