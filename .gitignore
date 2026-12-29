@@ -1,0 +1,39 @@
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Credenciales
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Archivos temporales
+__pycache__/
+*.pyc
+*.bak
+
+# Datos institucionales
+datos/
+exportaciones/
+*.xlsx
+*.xls
+
+# Bases de datos locales
+*.db
+*.sqlite
+*.sqlite3
+
+# Sistema operativo
+.DS_Store
+
+# Respaldos y diagnósticos
+diagnosticos/
+respaldos/
+backups/
+*.zip
+*.log
+*.dump
+*.dmp
