@@ -2752,6 +2752,7 @@ class SistemaEscuelaConsola:
             "HORARIOS GUARDADOS",
 
             [
+                ("Depurar y optimizar horario", self.optimizar_horario_visual),
                 ("Generar horario automático", self.generar_horario_visual),
                 ("Consultar propuesta generada", self.ver_propuesta_motor),
                 ("Diagnóstico del motor", self.diagnostico_motor_visual),
@@ -2779,11 +2780,665 @@ class SistemaEscuelaConsola:
         )
 
 
+    def medir_calidad_motor(self, entrada, propuesta):
+
+        from collections import defaultdict
+
+        ocup = defaultdict(set)
+
+        for f in propuesta["filas"]:
+
+            for d in f["docente_ids"]:
+
+                if entrada["docentes"][d]["tipo"] == "REGULAR":
+
+                    ocup[
+                        d,
+                        f["jornada_id"],
+                        f["dia"]
+                    ].update(
+                        range(
+                            f["franja_inicio"],
+                            f["franja_inicio"] + f["duracion"]
+                        )
+                    )
+
+        detalle = defaultdict(int)
+        prioridad = 0
+
+        for (d, j, dia), slots in ocup.items():
+
+            detalle[d] += (
+                max(slots)
+                - min(slots)
+                + 1
+                - len(slots)
+            )
+
+            prioridad += sum(
+                n - 1 for n in slots
+            )
+
+        return dict(
+            huecos=sum(detalle.values()),
+            prioridad=prioridad,
+            jornadas=len(ocup),
+            detalle=dict(detalle)
+        )
+
+
+    def objetivo_optimizacion_motor(
+        self,
+        modelo,
+        entrada,
+        ocup_doc,
+        sesiones,
+        prioridad,
+        propuesta_base
+    ):
+
+        if (
+            propuesta_base is None
+            or not propuesta_base.get("filas")
+        ):
+
+            raise ValueError(
+                "La optimización requiere "
+                "una propuesta completa."
+            )
+
+        base = {
+            (
+                f["demanda_id"],
+                f["bloque_id"]
+            ): f
+            for f in propuesta_base["filas"]
+        }
+
+        if (
+            len(base) != len(sesiones)
+            or len(base) != len(propuesta_base["filas"])
+        ):
+
+            raise ValueError(
+                "La propuesta no corresponde "
+                "a la carga actual."
+            )
+
+        # =========================================
+        # 1. DETECTAR HORAS PUENTE DOCENTES
+        # =========================================
+
+        huecos = []
+
+        for d, j, dia in sorted({
+            (d, j, di)
+            for d, j, di, n in ocup_doc
+        }):
+
+            if entrada["docentes"][d]["tipo"] != "REGULAR":
+                continue
+
+            oc = [
+                ocup_doc[d, j, dia, n]
+                for n in range(1, 9)
+            ]
+
+            for k in range(1, 7):
+
+                antes = modelo.NewBoolVar(
+                    f"antes_{d}_{j}_{dia}_{k}"
+                )
+
+                despues = modelo.NewBoolVar(
+                    f"despues_{d}_{j}_{dia}_{k}"
+                )
+
+                gap = modelo.NewBoolVar(
+                    f"puente_{d}_{j}_{dia}_{k}"
+                )
+
+                modelo.AddMaxEquality(
+                    antes,
+                    oc[:k]
+                )
+
+                modelo.AddMaxEquality(
+                    despues,
+                    oc[k + 1:]
+                )
+
+                modelo.Add(gap <= antes)
+                modelo.Add(gap <= despues)
+                modelo.Add(gap <= 1 - oc[k])
+
+                modelo.Add(
+                    gap >= antes + despues - oc[k] - 1
+                )
+
+                huecos.append(gap)
+
+        # =========================================
+        # 2. APROVECHAR EL HORARIO ANTERIOR
+        # =========================================
+
+        movimientos = []
+
+        for (
+            i,
+            b,
+            demanda,
+            h,
+            opciones,
+            elecciones
+        ) in sesiones:
+
+            f = base.get((i, b))
+
+            if (
+                f is None
+                or len(f["espacio_ids"]) != len(elecciones)
+            ):
+
+                raise ValueError(
+                    "Propuesta anterior desactualizada."
+                )
+
+            elegida = None
+
+            for x, dia, n, ini, fin in opciones:
+
+                coincide = int(
+                    (dia, n)
+                    == (f["dia"], f["franja_inicio"])
+                )
+
+                modelo.AddHint(x, coincide)
+
+                if coincide:
+
+                    elegida = x
+
+            if elegida is None:
+
+                raise ValueError(
+                    "La franja anterior "
+                    "ya no está disponible."
+                )
+
+            movimientos.append(
+                1 - elegida
+            )
+
+            # Conservar espacios siempre que sea posible.
+
+            for rol, variables in enumerate(elecciones):
+
+                anterior = None
+
+                for e, p in variables:
+
+                    coincide = int(
+                        e == f["espacio_ids"][rol]
+                    )
+
+                    modelo.AddHint(p, coincide)
+
+                    if coincide:
+
+                        anterior = p
+
+                if anterior is None:
+
+                    raise ValueError(
+                        "El espacio anterior "
+                        "ya no está disponible."
+                    )
+
+                movimientos.append(
+                    1 - anterior
+                )
+
+        # =========================================
+        # 3. OBJETIVO MATEMÁTICO JERÁRQUICO
+        # =========================================
+
+        peso_prioridad = (
+            len(movimientos) + 1
+        )
+
+        peso_huecos = (
+            7 * sum(
+                entrada["horas_docente"].values()
+            ) + 1
+        ) * peso_prioridad
+
+        costo = (
+            peso_huecos * sum(huecos)
+            + peso_prioridad * sum(prioridad)
+            + sum(movimientos)
+        )
+
+        anterior = self.medir_calidad_motor(
+            entrada,
+            propuesta_base
+        )
+
+        # No aceptar un costo peor que el inicial.
+
+        modelo.Add(
+            costo
+            <= anterior["huecos"] * peso_huecos
+            + anterior["prioridad"] * peso_prioridad
+        )
+
+        modelo.Minimize(costo)
+
+
+    def optimizar_horario_visual(self):
+
+        import threading
+        from queue import Queue, Empty
+
+        if getattr(self, "_motor_en_curso", False):
+
+            print(
+                "Ya existe una generación "
+                "u optimización en ejecución."
+            )
+
+            return
+
+        propuesta = getattr(
+            self,
+            "_propuesta_motor",
+            None
+        )
+
+        if (
+            not propuesta
+            or not propuesta[1].get("filas")
+            or propuesta[1]["estado"] not in (
+                "FEASIBLE",
+                "OPTIMAL"
+            )
+        ):
+
+            print(
+                "Primero genere una propuesta "
+                "válida de horario."
+            )
+
+            return
+
+        entrada_anterior, base = propuesta
+
+        # =========================================
+        # 4. COMPROBAR DATOS REALES DE ORACLE
+        # =========================================
+
+        actual = self.preparar_entrada_motor(
+            entrada_anterior["anio"]
+        )
+
+        if actual["errores"]:
+
+            tabla(
+                ("Diagnóstico bloqueante",),
+                [
+                    (e,)
+                    for e in actual["errores"]
+                ]
+            )
+
+            return
+
+        def firmas(r):
+
+            return sorted(
+                (
+                    d["grupo_id"],
+                    d["jornada_id"],
+                    d["regla"],
+                    tuple(d["materia_ids"]),
+                    tuple(d["docente_ids"]),
+                    tuple(
+                        (
+                            b["duracion"],
+                            tuple(
+                                tuple(sorted(c))
+                                for c in b["espacios"]
+                            )
+                        )
+                        for b in d["bloques"]
+                    )
+                )
+                for d in r["demandas"]
+            )
+
+        claves = (
+            "anio",
+            "periodo_id",
+            "grupos",
+            "docentes",
+            "franjas",
+            "espacios",
+            "disponibilidad",
+            "registros",
+            "horas_grupo",
+            "horas_docente"
+        )
+
+        if (
+            any(
+                actual[k] != entrada_anterior[k]
+                for k in claves
+            )
+            or firmas(actual) != firmas(entrada_anterior)
+        ):
+
+            print(
+                "Los datos académicos cambiaron. "
+                "Genere una propuesta nueva "
+                "antes de optimizar."
+            )
+
+            return
+
+        entrada = dict(entrada_anterior)
+
+        entrada["alertas"] = list(
+            actual["alertas"]
+        )
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                cur.execute(
+                    "SELECT id, nombre FROM materias"
+                )
+
+                entrada["materias"] = dict(
+                    cur.fetchall()
+                )
+
+        tiempo = input(
+            "Tiempo máximo de optimización "
+            "(Enter = 180 segundos): "
+        ).strip()
+
+        if tiempo and (
+            not tiempo.isdigit()
+            or not 10 <= int(tiempo) <= 900
+        ):
+
+            print("Tiempo inválido.")
+
+            return
+
+        alerta = input(
+            "Alertar transición entre jornadas (S/n): "
+        ).strip().casefold()
+
+        if alerta not in ("", "s", "n"):
+
+            print("Respuesta inválida.")
+
+            return
+
+        segundos = int(tiempo) if tiempo else 180
+
+        inicial = self.medir_calidad_motor(
+            entrada,
+            base
+        )
+
+        def resolver():
+
+            try:
+
+                return self.resolver_horario_motor(
+                    entrada,
+                    segundos,
+                    alerta != "n",
+                    optimizar=True,
+                    propuesta_base=base
+                )
+
+            except Exception as error:
+
+                return dict(
+                    estado="ERROR",
+                    errores=[str(error)],
+                    filas=[],
+                    alertas=[],
+                    segundos=0
+                )
+
+        # =========================================
+        # 5. COMPARAR CALIDAD ANTES Y DESPUÉS
+        # =========================================
+
+        def finalizar(nueva):
+
+            self._motor_en_curso = False
+
+            if (
+                nueva["estado"] not in (
+                    "FEASIBLE",
+                    "OPTIMAL"
+                )
+                or nueva["errores"]
+                or not nueva["filas"]
+            ):
+
+                mensaje = (
+                    f"Optimización: {nueva['estado']}. "
+                    "Se conserva la propuesta anterior. "
+                    + "; ".join(nueva["errores"])
+                )
+
+                self._ultimo_aviso_optimizacion = (
+                    id(base),
+                    mensaje
+                )
+
+                return mensaje
+
+            final = self.medir_calidad_motor(
+                entrada,
+                nueva
+            )
+
+            if (
+                final["huecos"],
+                final["prioridad"]
+            ) > (
+                inicial["huecos"],
+                inicial["prioridad"]
+            ):
+
+                mensaje = (
+                    "No se obtuvo una mejora aceptable. "
+                    "Se conserva la propuesta anterior."
+                )
+
+                self._ultimo_aviso_optimizacion = (
+                    id(base),
+                    mensaje
+                )
+
+                return mensaje
+
+            anterior = {
+                (
+                    f["demanda_id"],
+                    f["bloque_id"]
+                ): f
+                for f in base["filas"]
+            }
+
+            cambios_horario = 0
+            cambios_espacio = 0
+
+            for f in nueva["filas"]:
+
+                a = anterior[
+                    f["demanda_id"],
+                    f["bloque_id"]
+                ]
+
+                cambios_horario += (
+                    a["dia"],
+                    a["franja_inicio"]
+                ) != (
+                    f["dia"],
+                    f["franja_inicio"]
+                )
+
+                cambios_espacio += sum(
+                    e != v
+                    for e, v in zip(
+                        a["espacio_ids"],
+                        f["espacio_ids"]
+                    )
+                )
+
+            nueva["comparacion"] = [
+                (
+                    "Horas puente de docentes regulares",
+                    inicial["huecos"],
+                    final["huecos"]
+                ),
+                (
+                    "Penalización de prioridad temprana",
+                    inicial["prioridad"],
+                    final["prioridad"]
+                ),
+                (
+                    "Jornadas-docente activas (regulares)",
+                    inicial["jornadas"],
+                    final["jornadas"]
+                ),
+                (
+                    "Bloques reubicados",
+                    0,
+                    cambios_horario
+                ),
+                (
+                    "Espacios reasignados",
+                    0,
+                    cambios_espacio
+                )
+            ]
+
+            self._propuesta_motor = (
+                entrada,
+                nueva
+            )
+
+            mensaje = (
+                f"Optimización: {nueva['estado']}. "
+                f"Horas puente: {inicial['huecos']} "
+                f"→ {final['huecos']}."
+            )
+
+            self._ultimo_aviso_optimizacion = (
+                id(nueva),
+                mensaje
+            )
+
+            return mensaje
+
+        if not hasattr(self, "area"):
+
+            print(finalizar(resolver()))
+
+            self.ver_propuesta_motor()
+
+            return
+
+        # =========================================
+        # 6. OPTIMIZACIÓN EN SEGUNDO PLANO
+        # =========================================
+
+        self._motor_en_curso = True
+
+        etiqueta = self.ctk.CTkLabel(
+            self.area,
+            text=(
+                "Optimizando · horas puente iniciales: "
+                f"{inicial['huecos']}"
+            ),
+            text_color=self.colores["verde"],
+            wraplength=750
+        )
+
+        etiqueta.pack(
+            anchor="w",
+            padx=25,
+            pady=12
+        )
+
+        cola = Queue()
+
+        def trabajo():
+
+            cola.put(resolver())
+
+        def consultar():
+
+            try:
+
+                res = cola.get_nowait()
+
+            except Empty:
+
+                self.ventana.after(
+                    300,
+                    consultar
+                )
+
+                return
+
+            mensaje = finalizar(res)
+
+            if etiqueta.winfo_exists():
+
+                etiqueta.configure(
+                    text=mensaje
+                )
+
+                self.ctk.CTkButton(
+                    self.area,
+                    text="Consultar propuesta y calidad",
+                    command=self.ver_propuesta_motor,
+                    fg_color=self.colores["verde"]
+                ).pack(
+                    anchor="w",
+                    padx=25,
+                    pady=10
+                )
+
+        threading.Thread(
+            target=trabajo,
+            daemon=True
+        ).start()
+
+        self.ventana.after(
+            300,
+            consultar
+        )
+
+
     def resolver_horario_motor(
         self,
         r,
         segundos=120,
-        alertar_transicion=True
+        alertar_transicion=True, *, optimizar=False, propuesta_base=None
     ):
 
         from collections import defaultdict, Counter
@@ -3194,7 +3849,15 @@ class SistemaEscuelaConsola:
         # 9. OBJETIVO DE OPTIMIZACIÓN
         # =========================================
 
-        modelo.Minimize(sum(prioridad))
+        if optimizar:
+            self.objetivo_optimizacion_motor(
+                modelo, r, ocup_doc, sesiones,
+                prioridad, propuesta_base
+            )
+            salida["modo"] = "OPTIMIZADO"
+        else:
+            modelo.Minimize(sum(prioridad))
+            salida["modo"] = "GENERACION"
 
         solver = cp_model.CpSolver()
 
@@ -3663,8 +4326,11 @@ class SistemaEscuelaConsola:
         if res["estado"] == "OPTIMAL":
 
             resumen += (
-                " · Óptima para el objetivo "
-                "de prioridad temprana."
+                " · Óptima para el objetivo de "
+                "compactación y estabilidad."
+                if res.get("modo") == "OPTIMIZADO"
+                else
+                " · Óptima para el objetivo de prioridad temprana."
             )
 
         if visual:
@@ -3679,6 +4345,53 @@ class SistemaEscuelaConsola:
             self.tabla_visual
             if visual else tabla
         )
+
+        aviso = getattr(
+            self,
+            "_ultimo_aviso_optimizacion",
+            None
+        )
+
+        if aviso and aviso[0] == id(res):
+
+            if visual:
+                self.mostrar_resultado_visual(aviso[1])
+            else:
+                print(aviso[1])
+
+        if res["filas"]:
+
+            calidad = self.medir_calidad_motor(
+                entrada,
+                res
+            )
+
+            if res.get("comparacion"):
+
+                mostrar(
+                    ("Indicador", "Anterior", "Optimizado"),
+                    res["comparacion"]
+                )
+
+            else:
+
+                mostrar(
+                    ("Indicador", "Valor"),
+                    [
+                        (
+                            "Horas puente de docentes regulares",
+                            calidad["huecos"]
+                        ),
+                        (
+                            "Penalización de prioridad temprana",
+                            calidad["prioridad"]
+                        ),
+                        (
+                            "Jornadas-docente activas",
+                            calidad["jornadas"]
+                        )
+                    ]
+                )
 
         avisos = [
             ("ERROR", e)
