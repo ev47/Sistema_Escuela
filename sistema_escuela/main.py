@@ -2752,6 +2752,7 @@ class SistemaEscuelaConsola:
             "HORARIOS GUARDADOS",
 
             [
+                ("Cuadrícula semanal de propuestas", self.cuadricula_horario_visual),
                 ("Depurar y optimizar horario", self.optimizar_horario_visual),
                 ("Generar horario automático", self.generar_horario_visual),
                 ("Consultar propuesta generada", self.ver_propuesta_motor),
@@ -2778,6 +2779,947 @@ class SistemaEscuelaConsola:
                 )
             ]
         )
+
+
+    def cuadricula_horario_visual(self):
+
+        from tkinter import StringVar
+        import unicodedata
+
+        if not hasattr(self, "area"):
+
+            print(
+                "La cuadrícula requiere "
+                "la interfaz gráfica."
+            )
+
+            return
+
+        self.encabezado_visual(
+            "Cuadrícula semanal",
+            "Consulta de la propuesta generada · sin publicar"
+        )
+
+        propuesta = getattr(
+            self,
+            "_propuesta_motor",
+            None
+        )
+
+        if (
+            not propuesta
+            or not propuesta[1].get("filas")
+            or propuesta[1]["estado"] not in (
+                "FEASIBLE",
+                "OPTIMAL"
+            )
+        ):
+
+            self.mostrar_resultado_visual(
+                "Primero debe generarse "
+                "una propuesta válida."
+            )
+
+            return
+
+        entrada, res = propuesta
+
+        F, G, D, E, M = (
+            entrada[k]
+            for k in (
+                "franjas",
+                "grupos",
+                "docentes",
+                "espacios",
+                "materias"
+            )
+        )
+
+        datos = res["filas"]
+
+        ctk = self.ctk
+
+        colores_tipo = {
+            "REGULAR": "#E5F2F3",
+            "LABORATORIO": "#E7ECFC",
+            "TALLER": "#FFF0D7",
+            "MODULO_DOBLE": "#E5F4E8"
+        }
+
+        modos = (
+            "Secciones",
+            "Docentes",
+            "Aulas y talleres",
+            "Resumen por jornada"
+        )
+
+        turnos = {
+            j: f[2]
+            for (j, n), f in F.items()
+        }
+
+        turnos_op = {
+            "Todas las jornadas": None
+        }
+
+        turnos_op.update({
+            f"{t.title()} · ID {j}": j
+            for j, t in sorted(turnos.items())
+        })
+
+        opciones = {
+
+            "Secciones": {
+                f"{v['nombre']} · {v['turno']} · ID {i}": i
+                for i, v in G.items()
+            },
+
+            "Docentes": {
+                f"{v['nombre']} · ID {i}": i
+                for i, v in D.items()
+            },
+
+            "Aulas y talleres": {
+                f"{v['nombre']} · ID {i}": i
+                for i, v in E.items()
+            },
+
+            "Resumen por jornada": {
+                "Todos los grupos": None
+            }
+
+        }
+
+        def normal(x):
+
+            return "".join(
+                c for c in unicodedata.normalize(
+                    "NFKD",
+                    str(x).casefold()
+                )
+                if not unicodedata.combining(c)
+            )
+
+        def recortar(x, n=45):
+
+            x = str(x)
+
+            return (
+                x if len(x) <= n
+                else x[:n - 1] + "…"
+            )
+
+        def materia(i):
+
+            return M.get(
+                i,
+                f"Materia ID {i}"
+            )
+
+        def hora(m):
+
+            return (
+                f"{int(m) // 60:02d}:"
+                f"{int(m) % 60:02d}"
+            )
+
+        # =========================================
+        # 1. CONTROLES Y FILTROS SUPERIORES
+        # =========================================
+
+        controles = ctk.CTkFrame(
+            self.area,
+            fg_color="#FFFFFF",
+            corner_radius=12
+        )
+
+        controles.pack(
+            fill="x",
+            padx=25,
+            pady=(0, 12)
+        )
+
+        controles.grid_columnconfigure(0, weight=1)
+        controles.grid_columnconfigure(1, weight=1)
+        controles.grid_columnconfigure(2, weight=2)
+
+        modo = StringVar(value=modos[0])
+        entidad = StringVar(value="")
+        turno = StringVar(value="Todas las jornadas")
+
+        def rotulo(texto, columna):
+
+            ctk.CTkLabel(
+                controles,
+                text=texto,
+                text_color=self.colores["texto"]
+            ).grid(
+                row=0,
+                column=columna,
+                sticky="w",
+                padx=12,
+                pady=(12, 3)
+            )
+
+        rotulo("Consultar por", 0)
+        rotulo("Jornada", 1)
+        rotulo("Docente, sección o espacio", 2)
+
+        tipo_selector = ctk.CTkOptionMenu(
+            controles,
+            variable=modo,
+            values=list(modos),
+            fg_color=self.colores["verde"]
+        )
+
+        tipo_selector.grid(
+            row=1,
+            column=0,
+            sticky="ew",
+            padx=12,
+            pady=4
+        )
+
+        turno_selector = ctk.CTkOptionMenu(
+            controles,
+            variable=turno,
+            values=list(turnos_op),
+            fg_color=self.colores["verde"]
+        )
+
+        turno_selector.grid(
+            row=1,
+            column=1,
+            sticky="ew",
+            padx=12,
+            pady=4
+        )
+
+        selector = ctk.CTkOptionMenu(
+            controles,
+            variable=entidad,
+            values=["Seleccione"],
+            fg_color=self.colores["verde"]
+        )
+
+        selector.grid(
+            row=1,
+            column=2,
+            sticky="ew",
+            padx=12,
+            pady=4
+        )
+
+        buscador = ctk.CTkEntry(
+            controles,
+            placeholder_text="Buscar por nombre o ID"
+        )
+
+        buscador.grid(
+            row=2,
+            column=2,
+            sticky="ew",
+            padx=12,
+            pady=(4, 12)
+        )
+
+        panel = ctk.CTkFrame(
+            self.area,
+            fg_color="transparent"
+        )
+
+        panel.pack(
+            fill="both",
+            expand=True,
+            padx=25,
+            pady=10
+        )
+
+        # =========================================
+        # 2. BUSCADORES DINÁMICOS
+        # =========================================
+
+        def actualizar_opciones(_=None):
+
+            mapa = opciones[modo.get()]
+
+            termino = (
+                normal(buscador.get())
+                if modo.get() != modos[3]
+                else ""
+            )
+
+            valores = sorted(
+                (
+                    k for k in mapa
+                    if termino in normal(k)
+                ),
+                key=str.casefold
+            )
+
+            selector.configure(
+                values=valores or ["Sin coincidencias"]
+            )
+
+            if entidad.get() not in valores:
+
+                entidad.set(
+                    valores[0]
+                    if valores
+                    else "Sin coincidencias"
+                )
+
+        def cambiar_modo(_=None):
+
+            buscador.configure(state="normal")
+            buscador.delete(0, "end")
+
+            es_resumen = modo.get() == modos[3]
+
+            buscador.configure(
+                state="disabled"
+                if es_resumen
+                else "normal"
+            )
+
+            selector.configure(
+                state="disabled"
+                if es_resumen
+                else "normal"
+            )
+
+            actualizar_opciones()
+            dibujar()
+
+        # =========================================
+        # 3. DETALLE COMPLETO DE UNA ASIGNACIÓN
+        # =========================================
+
+        def detalle(actividades):
+
+            ventana = ctk.CTkToplevel(
+                self.ventana
+            )
+
+            ventana.title("Detalle de asignación")
+            ventana.geometry("740x520")
+            ventana.transient(self.ventana)
+
+            texto = ctk.CTkTextbox(
+                ventana,
+                wrap="word",
+                font=("Arial", 14)
+            )
+
+            texto.pack(
+                fill="both",
+                expand=True,
+                padx=15,
+                pady=15
+            )
+
+            lineas = []
+
+            for f in actividades:
+
+                g = G[f["grupo_id"]]
+
+                lineas.append(
+                    f"{DIAS[f['dia']]} · "
+                    f"{g['nombre']} · {g['turno']}"
+                )
+
+                lineas.append(
+                    f"{hora(f['inicio_min'])} - "
+                    f"{hora(f['fin_min'])} | "
+                    f"{f['duracion']} horas clase | "
+                    f"{f['regla']}"
+                )
+
+                for m, d, e in zip(
+                    f["materia_ids"],
+                    f["docente_ids"],
+                    f["espacio_ids"]
+                ):
+
+                    lineas.append(
+                        f"Asignatura: {materia(m)}"
+                    )
+
+                    lineas.append(
+                        f"Docente: {D[d]['nombre']}"
+                    )
+
+                    lineas.append(
+                        f"Espacio: {E[e]['nombre']}"
+                    )
+
+                lineas.append("-" * 48)
+
+            texto.insert(
+                "1.0",
+                chr(10).join(lineas)
+            )
+
+            texto.configure(state="disabled")
+
+            ctk.CTkButton(
+                ventana,
+                text="Cerrar",
+                command=ventana.destroy,
+                fg_color=self.colores["verde"]
+            ).pack(pady=(0, 12))
+
+        # =========================================
+        # 4. FILTRAR PROPUESTAS REALES
+        # =========================================
+
+        def filtrar():
+
+            m = modo.get()
+            clave = entidad.get()
+
+            if clave not in opciones[m]:
+
+                return None, []
+
+            i = opciones[m][clave]
+
+            if m == modos[0]:
+
+                filas = [
+                    f for f in datos
+                    if f["grupo_id"] == i
+                ]
+
+            elif m == modos[1]:
+
+                filas = [
+                    f for f in datos
+                    if i in f["docente_ids"]
+                ]
+
+            elif m == modos[2]:
+
+                filas = [
+                    f for f in datos
+                    if i in f["espacio_ids"]
+                ]
+
+            else:
+
+                filas = list(datos)
+
+            j = turnos_op.get(turno.get())
+
+            if j is not None:
+
+                filas = [
+                    f for f in filas
+                    if f["jornada_id"] == j
+                ]
+
+            return i, filas
+
+        # =========================================
+        # 5. INFORMACIÓN DE CADA CELDA
+        # =========================================
+
+        def contenido(f, i, n):
+
+            m = modo.get()
+
+            grupo = G[f["grupo_id"]]["nombre"]
+
+            doble = (
+                f["regla"] == "MODULO_DOBLE"
+            )
+
+            rol = 0
+
+            if m == modos[1]:
+
+                rol = f["docente_ids"].index(i)
+
+            elif m == modos[2]:
+
+                rol = f["espacio_ids"].index(i)
+
+            asunto = materia(
+                f["materia_ids"][rol]
+            )
+
+            if doble and m == modos[0]:
+
+                asunto = "Módulos básicos dobles"
+
+            if n != f["franja_inicio"]:
+
+                return (
+                    "↳ "
+                    + recortar(asunto, 36)
+                    + chr(10)
+                    + "Continuación del bloque"
+                )
+
+            if m == modos[0]:
+
+                if doble:
+
+                    lineas = [
+                        asunto,
+                        *(
+                            recortar(
+                                D[d]["nombre"],
+                                30
+                            )
+                            for d in f["docente_ids"]
+                        ),
+                        "2 talleres simultáneos"
+                    ]
+
+                else:
+
+                    lineas = [
+                        recortar(asunto),
+                        recortar(
+                            D[f["docente_ids"][0]]["nombre"],
+                            34
+                        ),
+                        recortar(
+                            E[f["espacio_ids"][0]]["nombre"],
+                            30
+                        )
+                    ]
+
+            elif m == modos[1]:
+
+                lineas = [
+                    recortar(asunto),
+                    recortar(grupo, 34),
+                    recortar(
+                        E[f["espacio_ids"][rol]]["nombre"],
+                        30
+                    )
+                ]
+
+            else:
+
+                lineas = [
+                    recortar(asunto),
+                    recortar(grupo, 34),
+                    recortar(
+                        D[f["docente_ids"][rol]]["nombre"],
+                        30
+                    )
+                ]
+
+            if f["duracion"] > 1:
+
+                lineas.append(
+                    f"Bloque de {f['duracion']} h"
+                )
+
+            return chr(10).join(lineas)
+
+        # =========================================
+        # 6. CONSTRUIR CUADRÍCULA SEMANAL
+        # =========================================
+
+        def dibujar(_=None):
+
+            for w in panel.winfo_children():
+
+                w.destroy()
+
+            i, filas = filtrar()
+
+            if entidad.get() not in opciones[modo.get()]:
+
+                ctk.CTkLabel(
+                    panel,
+                    text="No hay coincidencias para la búsqueda."
+                ).pack(pady=20)
+
+                return
+
+            j_elegida = turnos_op.get(
+                turno.get()
+            )
+
+            resumen = (
+                modo.get() == modos[3]
+            )
+
+            if j_elegida is not None:
+
+                jornadas = [j_elegida]
+
+            elif modo.get() == modos[0]:
+
+                jornadas = [
+                    G[i]["jornada_id"]
+                ]
+
+            elif resumen:
+
+                jornadas = sorted(turnos)
+
+            else:
+
+                jornadas = sorted({
+                    f["jornada_id"]
+                    for f in filas
+                }) or sorted(turnos)
+
+            total = sum(
+                f["duracion"]
+                for f in filas
+            )
+
+            unidades = (
+                "horas de grupo"
+                if resumen or modo.get() == modos[0]
+                else (
+                    "horas docentes"
+                    if modo.get() == modos[1]
+                    else "horas de uso"
+                )
+            )
+
+            ctk.CTkLabel(
+                panel,
+                text=(
+                    f"Periodo {entrada['anio']} · "
+                    f"{total} {unidades} · "
+                    f"{len(filas)} bloques · "
+                    f"{res['estado']}"
+                ),
+                font=("Arial", 15, "bold"),
+                text_color=self.colores["texto"]
+            ).pack(
+                anchor="w",
+                pady=(0, 8)
+            )
+
+            ctk.CTkLabel(
+                panel,
+                text="Seleccioná una clase para ver el detalle completo.",
+                text_color=self.colores["gris"]
+            ).pack(
+                anchor="w",
+                pady=(0, 8)
+            )
+
+            # Leyenda de colores.
+
+            leyenda = ctk.CTkFrame(
+                panel,
+                fg_color="transparent"
+            )
+
+            leyenda.pack(
+                fill="x",
+                pady=(0, 12)
+            )
+
+            for regla, color in colores_tipo.items():
+
+                ctk.CTkLabel(
+                    leyenda,
+                    text=regla.replace("_", " ").title(),
+                    fg_color=color,
+                    corner_radius=5,
+                    text_color="#15334C",
+                    padx=8,
+                    pady=4
+                ).pack(
+                    side="left",
+                    padx=(0, 6)
+                )
+
+            for j in jornadas:
+
+                ctk.CTkLabel(
+                    panel,
+                    text=turnos[j].title(),
+                    font=("Arial", 21, "bold"),
+                    text_color=self.colores["texto"]
+                ).pack(
+                    anchor="w",
+                    pady=(12, 8)
+                )
+
+                grilla = ctk.CTkFrame(
+                    panel,
+                    fg_color="#FFFFFF",
+                    corner_radius=8
+                )
+
+                grilla.pack(
+                    fill="x",
+                    pady=(0, 15)
+                )
+
+                grilla.grid_columnconfigure(
+                    0,
+                    minsize=100
+                )
+
+                for col in range(1, 6):
+
+                    grilla.grid_columnconfigure(
+                        col,
+                        weight=1,
+                        uniform="dia"
+                    )
+
+                for col, t in enumerate([
+                    "Franja",
+                    *[DIAS[d] for d in sorted(DIAS)]
+                ]):
+
+                    ctk.CTkLabel(
+                        grilla,
+                        text=t,
+                        fg_color=self.colores["menu"],
+                        text_color="#FFFFFF",
+                        height=36,
+                        font=("Arial", 13, "bold")
+                    ).grid(
+                        row=0,
+                        column=col,
+                        sticky="nsew",
+                        padx=2,
+                        pady=2
+                    )
+
+                por_slot = {}
+
+                for f in filas:
+
+                    if f["jornada_id"] != j:
+
+                        continue
+
+                    for n in range(
+                        f["franja_inicio"],
+                        f["franja_inicio"] + f["duracion"]
+                    ):
+
+                        por_slot.setdefault(
+                            (f["dia"], n),
+                            []
+                        ).append(f)
+
+                fila = 1
+                previo = None
+
+                for n in sorted(
+                    n for jj, n in F
+                    if jj == j
+                ):
+
+                    ini, fin, _ = F[j, n]
+
+                    # Receso dinámico según Oracle.
+
+                    if previo is not None and ini > previo:
+
+                        ctk.CTkLabel(
+                            grilla,
+                            text=(
+                                "Receso / pausa · "
+                                f"{hora(previo)} - {hora(ini)}"
+                            ),
+                            fg_color="#EDF1F5",
+                            text_color="#506174",
+                            height=28
+                        ).grid(
+                            row=fila,
+                            column=0,
+                            columnspan=6,
+                            sticky="ew",
+                            padx=2,
+                            pady=2
+                        )
+
+                        fila += 1
+
+                    ctk.CTkLabel(
+                        grilla,
+                        text=(
+                            f"{n}ª"
+                            + chr(10)
+                            + f"{hora(ini)} - {hora(fin)}"
+                        ),
+                        fg_color="#F4F7FA",
+                        text_color=self.colores["texto"],
+                        font=("Arial", 12, "bold"),
+                        height=70
+                    ).grid(
+                        row=fila,
+                        column=0,
+                        sticky="nsew",
+                        padx=2,
+                        pady=2
+                    )
+
+                    for col, dia in enumerate(
+                        sorted(DIAS),
+                        1
+                    ):
+
+                        actividades = por_slot.get(
+                            (dia, n),
+                            []
+                        )
+
+                        if not actividades:
+
+                            txt = "Libre"
+                            color = "#F4F7FA"
+
+                        elif resumen:
+
+                            docentes = {
+                                d
+                                for f in actividades
+                                for d in f["docente_ids"]
+                            }
+
+                            espacios = {
+                                e
+                                for f in actividades
+                                for e in f["espacio_ids"]
+                            }
+
+                            txt = (
+                                f"{len(actividades)} clases"
+                                + chr(10)
+                                + f"{len(docentes)} docentes"
+                                + chr(10)
+                                + f"{len(espacios)} espacios"
+                            )
+
+                            color = "#E5F2F3"
+
+                        elif len(actividades) > 1:
+
+                            txt = "Revisar: choque en propuesta"
+                            color = "#FDE2E2"
+
+                        else:
+
+                            f = actividades[0]
+
+                            txt = contenido(
+                                f,
+                                i,
+                                n
+                            )
+
+                            color = colores_tipo.get(
+                                f["regla"],
+                                "#E5F2F3"
+                            )
+
+                        celda = ctk.CTkFrame(
+                            grilla,
+                            fg_color=color,
+                            corner_radius=5
+                        )
+
+                        celda.grid(
+                            row=fila,
+                            column=col,
+                            sticky="nsew",
+                            padx=2,
+                            pady=2
+                        )
+
+                        ancho = max(
+                            90,
+                            min(
+                                210,
+                                (
+                                    self.ventana.winfo_width()
+                                    - 435
+                                ) // 5
+                            )
+                        )
+
+                        etiqueta = ctk.CTkLabel(
+                            celda,
+                            text=txt,
+                            wraplength=ancho,
+                            justify="left",
+                            anchor="w",
+                            text_color="#15334C",
+                            font=("Arial", 12)
+                        )
+
+                        etiqueta.pack(
+                            fill="both",
+                            expand=True,
+                            padx=8,
+                            pady=8
+                        )
+
+                        if actividades:
+
+                            accion = (
+                                lambda evento,
+                                a=tuple(actividades):
+                                detalle(a)
+                            )
+
+                            celda.bind(
+                                "<Button-1>",
+                                accion
+                            )
+
+                            etiqueta.bind(
+                                "<Button-1>",
+                                accion
+                            )
+
+                    previo = fin
+                    fila += 1
+
+        tipo_selector.configure(
+            command=cambiar_modo
+        )
+
+        turno_selector.configure(
+            command=dibujar
+        )
+
+        selector.configure(
+            command=dibujar
+        )
+
+        buscador.bind(
+            "<KeyRelease>",
+            actualizar_opciones
+        )
+
+        ctk.CTkButton(
+            controles,
+            text="Consultar horario",
+            command=dibujar,
+            fg_color=self.colores["verde"]
+        ).grid(
+            row=2,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            padx=12,
+            pady=(4, 12)
+        )
+
+        actualizar_opciones()
+        dibujar()
 
 
     def medir_calidad_motor(self, entrada, propuesta):
