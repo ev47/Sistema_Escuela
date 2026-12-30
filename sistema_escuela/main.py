@@ -3199,6 +3199,7 @@ class SistemaEscuelaConsola:
             "DOCENTES Y MATERIAS",
 
             [
+                ("Contratación y exclusividad docente", self.configuracion_docente_visual),
                 (
                     "Consultar docentes y carga académica",
                     self.listar_docentes
@@ -3220,6 +3221,505 @@ class SistemaEscuelaConsola:
                     self.agregar_especialidad
                 )
             ]
+        )
+
+
+    def configuracion_docente_visual(self):
+
+        from tkinter import StringVar, BooleanVar
+
+        if not hasattr(self, "area"):
+
+            print("Esta operación requiere la interfaz gráfica.")
+
+            return
+
+        ctk = self.ctk
+
+        anio = 2027
+
+        self.encabezado_visual(
+            "Contratación docente",
+            f"Periodo académico {anio}"
+        )
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                cur.execute(
+                    """
+                    SELECT id
+                    FROM periodos_academicos
+                    WHERE anio = :anio
+                    AND estado = 'ACTIVO'
+                    """,
+                    anio=anio
+                )
+
+                periodo = cur.fetchone()
+
+                if periodo is None:
+
+                    print("No existe un periodo activo.")
+
+                    return
+
+                periodo_id = periodo[0]
+
+                # DOCENTES VINCULADOS A LA CARGA REAL
+
+                cur.execute(
+                    """
+                    SELECT
+                        d.id,
+                        d.nombre,
+                        SUM(v.horas_clase)
+                    FROM vw_carga_academica v
+                    JOIN docentes d
+                        ON d.id = v.docente_id
+                    WHERE v.anio = :anio
+                    GROUP BY d.id, d.nombre
+                    ORDER BY d.nombre, d.id
+                    """,
+                    anio=anio
+                )
+
+                docentes = cur.fetchall()
+
+                # REGISTROS PENDIENTES DE VINCULACION
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM vw_carga_academica
+                    WHERE anio = :anio
+                    AND docente_id IS NULL
+                    """,
+                    anio=anio
+                )
+
+                pendientes = cur.fetchone()[0]
+
+                # COMPROBAR ESTRUCTURA CONTRACTUAL
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM user_tables
+                    WHERE table_name = 'CONFIG_DOCENTES_PERIODO'
+                    """
+                )
+
+                habilitado = bool(cur.fetchone()[0])
+
+                contratos = {}
+
+                if habilitado:
+
+                    cur.execute(
+                        """
+                        SELECT
+                            docente_id,
+                            horas_pagadas,
+                            tipo_docente,
+                            permitir_sobrecarga
+                        FROM config_docentes_periodo
+                        WHERE periodo_id = :periodo
+                        """,
+                        periodo=periodo_id
+                    )
+
+                    contratos = {
+                        r[0]: r[1:]
+                        for r in cur.fetchall()
+                    }
+
+
+        # ========================================================
+        # ESTADO DEL MODULO
+        # ========================================================
+
+        def etiqueta(texto, color=None):
+
+            ctk.CTkLabel(
+                self.area,
+                text=texto,
+                wraplength=750,
+                justify="left",
+                text_color=color or self.colores["gris"]
+            ).pack(
+                anchor="w",
+                padx=25,
+                pady=6
+            )
+
+        etiqueta(
+            f"Registros todavía sin docente vinculado: {pendientes}"
+        )
+
+        if pendientes:
+
+            etiqueta(
+                "La carga vinculada puede estar incompleta. "
+                "No se crearán contratos usando nombres importados.",
+                "#B45309"
+            )
+
+        if not habilitado:
+
+            etiqueta(
+                "Configuración contractual pendiente de habilitar. "
+                "El guardado permanece bloqueado.",
+                "#B45309"
+            )
+
+        if not docentes:
+
+            etiqueta(
+                "No hay docentes vinculados a la carga académica."
+            )
+
+            return
+
+
+        # ========================================================
+        # COMPARACION DE CARGA Y HORAS PAGADAS
+        # ========================================================
+
+        def estado(carga, contrato):
+
+            if contrato is None:
+
+                return "Sin configurar"
+
+            horas, tipo, permiso = contrato
+
+            if carga > horas:
+
+                if permiso == "S":
+
+                    return "Exceso autorizado"
+
+                return "Exceso no autorizado"
+
+            if carga == horas:
+
+                return "Igual a horas pagadas"
+
+            return "Dentro del límite"
+
+
+        filas = []
+
+        por_opcion = {}
+
+        for did, docente, carga in docentes:
+
+            opcion = f"{docente} · ID {did}"
+
+            por_opcion[opcion] = (did, carga)
+
+            contrato = contratos.get(did)
+
+            filas.append((
+                opcion,
+                int(carga),
+                int(contrato[0]) if contrato else "—",
+                contrato[1] if contrato else "—",
+                (
+                    "Sí" if contrato[2] == "S" else "No"
+                ) if contrato else "—",
+                estado(carga, contrato)
+            ))
+
+        self.tabla_visual(
+            (
+                "Docente",
+                "Carga vinculada",
+                "Horas pagadas",
+                "Tipo",
+                "Sobrecarga",
+                "Estado de carga"
+            ),
+            filas
+        )
+
+        if not habilitado:
+
+            return
+
+
+        # ========================================================
+        # FORMULARIO DE CONFIGURACION
+        # ========================================================
+
+        form = ctk.CTkFrame(
+            self.area,
+            fg_color=self.colores["blanco"],
+            corner_radius=12
+        )
+
+        form.pack(
+            fill="x",
+            padx=25,
+            pady=15
+        )
+
+        elegido = StringVar(
+            value=next(iter(por_opcion))
+        )
+
+        tipo = StringVar(value="REGULAR")
+
+        permiso = BooleanVar(value=False)
+
+
+        def rotulo(texto):
+
+            ctk.CTkLabel(
+                form,
+                text=texto,
+                text_color=self.colores["texto"]
+            ).pack(
+                anchor="w",
+                padx=20,
+                pady=(10, 3)
+            )
+
+
+        rotulo("Docente")
+
+        selector = ctk.CTkOptionMenu(
+            form,
+            values=list(por_opcion),
+            variable=elegido,
+            fg_color=self.colores["verde"]
+        )
+
+        selector.pack(fill="x", padx=20)
+
+        carga_label = ctk.CTkLabel(
+            form,
+            text=""
+        )
+
+        carga_label.pack(
+            anchor="w",
+            padx=20,
+            pady=6
+        )
+
+        rotulo("Horas clase pagadas por semana")
+
+        horas = ctk.CTkEntry(
+            form,
+            placeholder_text="Introducir horas reales"
+        )
+
+        horas.pack(fill="x", padx=20)
+
+        rotulo("Tipo de docente")
+
+        ctk.CTkOptionMenu(
+            form,
+            values=["REGULAR", "EXCLUSIVO"],
+            variable=tipo,
+            fg_color=self.colores["verde"]
+        ).pack(
+            fill="x",
+            padx=20
+        )
+
+        ctk.CTkCheckBox(
+            form,
+            text="Autorizar sobrecarga",
+            variable=permiso,
+            onvalue=True,
+            offvalue=False
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=15
+        )
+
+
+        def seleccionar(_=None):
+
+            did, carga = por_opcion[elegido.get()]
+
+            contrato = contratos.get(did)
+
+            carga_label.configure(
+                text=f"Carga vinculada: {int(carga)} horas clase"
+            )
+
+            horas.delete(0, "end")
+
+            if contrato:
+
+                horas.insert(
+                    0,
+                    str(int(contrato[0]))
+                )
+
+            tipo.set(
+                contrato[1] if contrato else "REGULAR"
+            )
+
+            permiso.set(
+                bool(contrato and contrato[2] == "S")
+            )
+
+
+        # ========================================================
+        # VALIDACION Y GUARDADO
+        # ========================================================
+
+        def guardar():
+
+            valor = horas.get().strip()
+
+            if (
+                not valor.isascii()
+                or not valor.isdecimal()
+                or len(valor) > 4
+                or not 0 <= int(valor) <= 9999
+            ):
+
+                self.messagebox.showwarning(
+                    "Horas inválidas",
+                    "Ingrese un entero de 0 a 9999.",
+                    parent=self.ventana
+                )
+
+                return
+
+            if tipo.get() not in ("REGULAR", "EXCLUSIVO"):
+
+                return
+
+            if permiso.get():
+
+                confirmado = self.messagebox.askyesno(
+                    "Confirmar sobrecarga",
+                    "¿Autoriza expresamente que este docente "
+                    "exceda sus horas pagadas?",
+                    parent=self.ventana
+                )
+
+                if not confirmado:
+
+                    return
+
+            did, _ = por_opcion[elegido.get()]
+
+            try:
+
+                with self.repo.transaccion(escritura=True):
+
+                    with conexion.cursor() as cur:
+
+                        cur.execute(
+                            """
+                            MERGE INTO config_docentes_periodo c
+
+                            USING (
+                                SELECT
+                                    p.id AS periodo_id,
+                                    :docente AS docente_id,
+                                    :horas AS horas_pagadas,
+                                    :tipo AS tipo_docente,
+                                    :permiso AS permitir_sobrecarga
+                                FROM periodos_academicos p
+                                WHERE p.id = :periodo
+                                AND p.estado = 'ACTIVO'
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM vw_carga_academica v
+                                    WHERE v.anio = p.anio
+                                    AND v.docente_id = :docente
+                                )
+                            ) x
+
+                            ON (
+                                c.periodo_id = x.periodo_id
+                                AND c.docente_id = x.docente_id
+                            )
+
+                            WHEN MATCHED THEN UPDATE SET
+                                c.horas_pagadas = x.horas_pagadas,
+                                c.tipo_docente = x.tipo_docente,
+                                c.permitir_sobrecarga =
+                                    x.permitir_sobrecarga
+
+                            WHEN NOT MATCHED THEN INSERT (
+                                periodo_id,
+                                docente_id,
+                                horas_pagadas,
+                                tipo_docente,
+                                permitir_sobrecarga
+                            )
+                            VALUES (
+                                x.periodo_id,
+                                x.docente_id,
+                                x.horas_pagadas,
+                                x.tipo_docente,
+                                x.permitir_sobrecarga
+                            )
+                            """,
+                            periodo=periodo_id,
+                            docente=did,
+                            horas=int(valor),
+                            tipo=tipo.get(),
+                            permiso="S" if permiso.get() else "N"
+                        )
+
+                        if cur.rowcount != 1:
+
+                            raise RuntimeError(
+                                "El periodo o la vinculación cambió."
+                            )
+
+            except Exception:
+
+                self.messagebox.showerror(
+                    "No guardado",
+                    "No se pudo guardar la configuración. "
+                    "Verifique el periodo y la vinculación docente.",
+                    parent=self.ventana
+                )
+
+                return
+
+            self.messagebox.showinfo(
+                "Guardado",
+                "Configuración docente guardada.",
+                parent=self.ventana
+            )
+
+            self.ejecutar_visual(
+                "Contratación docente",
+                self.configuracion_docente_visual
+            )
+
+
+        selector.configure(command=seleccionar)
+
+        seleccionar()
+
+        ctk.CTkButton(
+            form,
+            text="Guardar configuración",
+            command=guardar,
+            fg_color=self.colores["verde"],
+            height=42
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=15
         )
 
 
