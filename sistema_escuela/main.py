@@ -3465,23 +3465,23 @@ class SistemaEscuelaConsola:
 
             [
                 (
-                    "Consultar grupos",
+                    "Consultar secciones importadas",
                     self.listar_grupos
                 ),
                 (
-                    "Consultar jornadas, recesos y bloques",
+                    "Consultar jornadas y franjas académicas",
                     self.listar_jornadas
                 ),
                 (
-                    "Registrar un grupo",
+                    "Registrar un grupo (motor anterior)",
                     self.crear_grupo
                 ),
                 (
-                    "Registrar una jornada",
+                    "Registrar una jornada (motor anterior)",
                     self.crear_jornada
                 ),
                 (
-                    "Registrar un bloque de clase",
+                    "Registrar un bloque de clase (motor anterior)",
                     self.crear_bloque
                 )
             ]
@@ -3490,50 +3490,174 @@ class SistemaEscuelaConsola:
 
     def listar_grupos(self):
 
+        resumen = {}
+
+        for dato in self.leer_carga_academica_bd():
+
+            campos = tuple(
+                " ".join(str(dato[k]).split())
+                for k in (
+                    "grado",
+                    "modalidad",
+                    "seccion",
+                    "jornada"
+                )
+            )
+
+            clave = tuple(
+                x.casefold() for x in campos
+            )
+
+            r = resumen.setdefault(clave, {
+                "datos": campos,
+                "horas": 0,
+                "registros": 0,
+                "docentes": set(),
+                "materias": set()
+            })
+
+            r["horas"] += dato["horas"]
+
+            r["registros"] += 1
+
+            r["docentes"].add(
+                " ".join(dato["docente"].split()).casefold()
+            )
+
+            r["materias"].add(
+                " ".join(dato["materia"].split()).casefold()
+            )
+
+        print(
+            f"Combinaciones de sección y jornada: {len(resumen)}"
+        )
+
+        print(
+            "Las horas son carga docente, no horas del alumnado."
+        )
+
         tabla(
             (
-                "ID",
-                "Grupo y jornada"
+                "Grado",
+                "Modalidad",
+                "Sección",
+                "Jornada",
+                "Asignaturas",
+                "Referencias docentes",
+                "Registros",
+                "Horas docentes"
             ),
-            sorted(
-                opciones_grupos(
-                    leer_horario(self.repo)
-                ).items()
-            )
+            [
+                (
+                    *r["datos"],
+                    len(r["materias"]),
+                    len(r["docentes"]),
+                    r["registros"],
+                    r["horas"]
+                )
+                for _, r in sorted(
+                    resumen.items(),
+                    key=lambda par: (
+                        int(par[0][0]),
+                        par[0][1:]
+                    )
+                )
+            ]
         )
 
 
     def listar_jornadas(self):
 
-        h = leer_horario(self.repo)
+        # Mismo periodo que leer_carga_academica_bd().
+        anio = 2027
 
-        if not h.jornadas:
-            print("No hay jornadas registradas.")
+        conexion = self.conexion_academica()
 
-        for i, j in sorted(h.jornadas.items()):
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cursor:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        f.turno,
+                        f.numero_franja,
+                        f.inicio_min,
+                        f.fin_min,
+                        f.duracion_min,
+                        c.receso_despues,
+                        c.receso_min
+                    FROM vw_franjas_academicas f
+                    JOIN config_jornadas_periodo c
+                        ON c.id = f.configuracion_id
+                    WHERE f.anio = :anio
+                    ORDER BY f.turno, f.numero_franja
+                    """,
+                    anio=anio
+                )
+
+                registros = cursor.fetchall()
+
+        if not registros:
 
             print(
-                f"\n{i}. {etiqueta_jornada(j)}"
+                f"No hay franjas configuradas para {anio}."
             )
 
-            bloques = sorted(
-                (
-                    b for b in h.bloques
-                    if b.jornada_id == i
-                ),
+            return
 
-                key=lambda b: (
-                    b.inicio_min,
-                    b.fin_min
-                )
+        def hora(minutos):
+
+            return (
+                f"{int(minutos) // 60:02d}:"
+                f"{int(minutos) % 60:02d}"
             )
 
-            print(
-                "   " + (
-                    "   ".join(map(str, bloques))
-                    or "Sin bloques."
-                )
-            )
+        filas = []
+
+        for (
+            turno,
+            numero,
+            inicio,
+            fin,
+            duracion,
+            despues,
+            receso
+        ) in registros:
+
+            filas.append((
+                turno.title(),
+                f"Hora {numero}",
+                hora(inicio),
+                hora(fin),
+                int(duracion)
+            ))
+
+            if numero == despues:
+
+                filas.append((
+                    turno.title(),
+                    "Receso",
+                    hora(fin),
+                    hora(fin + receso),
+                    int(receso)
+                ))
+
+        print(
+            f"Configuración académica {anio}: "
+            f"{len(registros)} franjas diarias de clase."
+        )
+
+        tabla(
+            (
+                "Jornada",
+                "Franja",
+                "Inicio",
+                "Fin",
+                "Minutos"
+            ),
+            filas
+        )
 
 
     def elegir_jornada(self):
