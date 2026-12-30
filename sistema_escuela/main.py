@@ -5243,7 +5243,7 @@ class SistemaEscuelaConsola:
 
     def cuadricula_horario_visual(self):
 
-        from tkinter import StringVar
+        from tkinter import StringVar, BooleanVar
         import unicodedata
 
         if not hasattr(self, "area"):
@@ -5784,6 +5784,49 @@ class SistemaEscuelaConsola:
         # =========================================
 
         def dibujar(_=None):
+            if modo.get() == modos[3]:
+
+                modo_edicion.set(False)
+                casilla_edicion.configure(state="disabled")
+
+            else:
+
+                casilla_edicion.configure(state="normal")
+
+            vista_renderizada["clave"] = vista_actual()
+
+            if (
+                origen["vista"] != vista_actual()
+                or not modo_edicion.get()
+            ):
+                origen.update(fila=None, vista=None)
+
+            f_origen = origen["fila"]
+
+            if modo_edicion.get() and f_origen is not None:
+
+                estado_edicion.configure(
+                    text=(
+                        f"Origen: {G[f_origen['grupo_id']]['nombre']} · "
+                        f"{DIAS[f_origen['dia']]} · "
+                        f"franja {f_origen['franja_inicio']} · "
+                        f"{f_origen['duracion']} h. "
+                        "Seleccione la primera franja de destino."
+                    )
+                )
+
+            elif modo_edicion.get():
+
+                estado_edicion.configure(
+                    text="Seleccione el bloque de origen."
+                )
+
+            else:
+
+                estado_edicion.configure(
+                    text="Modo consulta: seleccione una clase para ver su detalle."
+                )
+
 
             for w in panel.winfo_children():
 
@@ -5861,7 +5904,7 @@ class SistemaEscuelaConsola:
 
             ctk.CTkLabel(
                 panel,
-                text="Seleccioná una clase para ver el detalle completo.",
+                text=("Seleccione origen y destino para editar." if modo_edicion.get() else "Seleccioná una clase para ver el detalle completo."),
                 text_color=self.colores["gris"]
             ).pack(
                 anchor="w",
@@ -6081,6 +6124,16 @@ class SistemaEscuelaConsola:
                                 "#E5F2F3"
                             )
 
+                        if (
+                            modo_edicion.get()
+                            and origen["fila"] is not None
+                            and any(
+                                clave_bloque(a) == clave_bloque(origen["fila"])
+                                for a in actividades
+                            )
+                        ):
+                            color = "#B5E4D8"
+
                         celda = ctk.CTkFrame(
                             grilla,
                             fg_color=color,
@@ -6123,26 +6176,260 @@ class SistemaEscuelaConsola:
                             pady=8
                         )
 
-                        if actividades:
-
-                            accion = (
-                                lambda evento,
-                                a=tuple(actividades):
-                                detalle(a)
-                            )
-
-                            celda.bind(
-                                "<Button-1>",
-                                accion
-                            )
-
-                            etiqueta.bind(
-                                "<Button-1>",
-                                accion
-                            )
+                        accion = (
+                            lambda evento, jj=j, dd=dia, nn=n, aa=tuple(actividades):
+                            clic_celda(jj, dd, nn, aa)
+                        )
+                        celda.bind("<Button-1>", accion)
+                        etiqueta.bind("<Button-1>", accion)
 
                     previo = fin
                     fila += 1
+
+        modo_edicion = BooleanVar(
+            master=self.ventana,
+            value=False
+        )
+
+        origen = {
+            "fila": None,
+            "vista": None
+        }
+
+        vista_renderizada = {"clave": None}
+
+        def vista_actual():
+            return modo.get(), entidad.get(), turno.get()
+
+        def clave_bloque(f):
+            return f["demanda_id"], f["bloque_id"]
+
+        def cancelar_origen(redibujar=True):
+
+            origen.update(fila=None, vista=None)
+
+            if redibujar:
+                dibujar()
+
+        def clic_celda(j, dia, n, actividades):
+
+            nonlocal propuesta, res, datos
+
+            if getattr(self, "_propuesta_motor", None) is not propuesta:
+
+                self.messagebox.showwarning(
+                    "Propuesta actualizada",
+                    "La cuadrícula cambió. Se actualizará.",
+                    parent=self.ventana
+                )
+
+                self.cuadricula_horario_visual()
+                return
+
+            if vista_actual() != vista_renderizada["clave"]:
+                dibujar()
+                return
+
+            if not modo_edicion.get() or modo.get() == modos[3]:
+
+                if actividades:
+                    detalle(actividades)
+
+                return
+
+            if getattr(self, "_motor_en_curso", False):
+
+                self.messagebox.showwarning(
+                    "Motor en ejecución",
+                    "Espere a que finalice el cálculo.",
+                    parent=self.ventana
+                )
+
+                return
+
+            # Seleccionar bloque de origen.
+
+            if origen["fila"] is None:
+
+                if len(actividades) != 1:
+
+                    estado_edicion.configure(
+                        text="Seleccione una celda con un único bloque."
+                    )
+
+                    return
+
+                origen.update(
+                    fila=actividades[0],
+                    vista=vista_actual()
+                )
+
+                dibujar()
+                return
+
+            # Seleccionar destino.
+
+            f = origen["fila"]
+            k = clave_bloque(f)
+            h = f["duracion"]
+
+            if j != f["jornada_id"]:
+
+                estado_edicion.configure(
+                    text="El destino debe estar en la misma jornada."
+                )
+
+                return
+
+            if (
+                not 1 <= n <= 8
+                or n + h - 1 > 8
+                or any(
+                    (j, s) not in F
+                    for s in range(n, n + h)
+                )
+            ):
+
+                estado_edicion.configure(
+                    text="El bloque completo no cabe en el destino."
+                )
+
+                return
+
+            if (dia, n) == (f["dia"], f["franja_inicio"]):
+
+                estado_edicion.configure(
+                    text="Ese es el origen. Seleccione otro destino."
+                )
+
+                return
+
+            movimientos = {
+                k: dict(
+                    dia=dia,
+                    franja_inicio=n,
+                    espacio_ids=tuple(f["espacio_ids"])
+                )
+            }
+
+            # Examinar todas las franjas del destino.
+
+            _, visibles = filtrar()
+
+            ocupantes = {
+                clave_bloque(b): b
+                for b in visibles
+                if clave_bloque(b) != k
+                and b["jornada_id"] == j
+                and b["dia"] == dia
+                and b["franja_inicio"] < n + h
+                and n < b["franja_inicio"] + b["duracion"]
+            }
+
+            # Intercambio de bloques completos.
+
+            if len(ocupantes) == 1:
+
+                kb, b = next(iter(ocupantes.items()))
+
+                if (
+                    b["duracion"] == h
+                    and b["franja_inicio"] == n
+                ):
+
+                    respuesta = self.messagebox.askyesnocancel(
+                        "Intercambiar bloques",
+                        "El destino contiene otro bloque del mismo tamaño. "
+                        "¿Preparar un intercambio? "
+                        "Sí: intercambiar. "
+                        "No: preparar solo el movimiento.",
+                        parent=self.ventana
+                    )
+
+                    if respuesta is None:
+                        return
+
+                    if respuesta:
+
+                        movimientos[kb] = dict(
+                            dia=f["dia"],
+                            franja_inicio=f["franja_inicio"],
+                            espacio_ids=tuple(b["espacio_ids"])
+                        )
+
+            # Reutilizar el editor y validador existentes.
+
+            cancelar_origen(False)
+
+            self.editar_horario_visual(
+                bloque_inicial=k,
+                movimientos_iniciales=movimientos,
+                propuesta_esperada=propuesta
+            )
+
+            # Actualizar la propuesta sin perder los filtros.
+
+            nueva = getattr(self, "_propuesta_motor", None)
+
+            if nueva is not propuesta:
+
+                if not nueva or nueva[0] is not entrada:
+
+                    self.cuadricula_horario_visual()
+                    return
+
+                propuesta = nueva
+                res = nueva[1]
+                datos = res["filas"]
+
+            dibujar()
+
+
+        casilla_edicion = ctk.CTkCheckBox(
+            controles,
+            text="Modo edición: origen y destino",
+            variable=modo_edicion,
+            command=cancelar_origen
+        )
+
+        casilla_edicion.grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            padx=12,
+            pady=6
+        )
+
+        ctk.CTkButton(
+            controles,
+            text="Cancelar selección",
+            command=cancelar_origen,
+            fg_color=self.colores["verde"]
+        ).grid(
+            row=3,
+            column=2,
+            sticky="ew",
+            padx=12,
+            pady=6
+        )
+
+        estado_edicion = ctk.CTkLabel(
+            controles,
+            text="",
+            wraplength=630,
+            justify="left",
+            text_color=self.colores["texto"]
+        )
+
+        estado_edicion.grid(
+            row=4,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=12,
+            pady=(0, 10)
+        )
 
         tipo_selector.configure(
             command=cambiar_modo
