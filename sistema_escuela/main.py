@@ -2752,6 +2752,8 @@ class SistemaEscuelaConsola:
             "HORARIOS GUARDADOS",
 
             [
+                ("Editar horario manualmente", self.editar_horario_visual),
+                ("Deshacer última edición manual", self.deshacer_edicion_motor_visual),
                 ("Guardar propuesta en Oracle", self.guardar_propuesta_oracle),
                 ("Historial de propuestas guardadas", self.historial_propuestas_oracle),
                 ("Cuadrícula semanal de propuestas", self.cuadricula_horario_visual),
@@ -2780,6 +2782,1126 @@ class SistemaEscuelaConsola:
                     self.ver_carga
                 )
             ]
+        )
+
+
+    def previsualizar_movimientos_motor(
+        self,
+        entrada,
+        filas,
+        cambios
+    ):
+
+        import copy
+
+        nuevas = copy.deepcopy(filas)
+
+        indice = {
+            (f["demanda_id"], f["bloque_id"]): f
+            for f in nuevas
+        }
+
+        errores = []
+
+        F = entrada["franjas"]
+
+        # =========================================
+        # 1. PREPARAR MOVIMIENTOS SIN ALTERAR ORIGINAL
+        # =========================================
+
+        for k, c in cambios.items():
+
+            f = indice.get(k)
+
+            if f is None:
+
+                errores.append(
+                    f"Bloque {k} inexistente."
+                )
+
+                continue
+
+            j = f["jornada_id"]
+            h = f["duracion"]
+
+            dia = c["dia"]
+            n = c["franja_inicio"]
+
+            if (
+                dia not in DIAS
+                or not 1 <= n <= 8
+                or n + h - 1 > 8
+                or any(
+                    (j, s) not in F
+                    for s in range(n, n + h)
+                )
+            ):
+
+                errores.append(
+                    f"Bloque {k}: "
+                    "destino fuera de su jornada."
+                )
+
+                continue
+
+            f.update(
+                dia=dia,
+                franja_inicio=n,
+                inicio_min=F[j, n][0],
+                fin_min=F[j, n + h - 1][1],
+                espacio_ids=tuple(c["espacio_ids"])
+            )
+
+        if errores:
+
+            return nuevas, errores
+
+        # Reutilizar el validador ya incorporado.
+
+        errores = self.validar_propuesta_motor(
+            entrada,
+            nuevas
+        )
+
+        nuevas.sort(
+            key=lambda f: (
+                f["dia"],
+                f["inicio_min"],
+                f["grupo_id"]
+            )
+        )
+
+        return nuevas, errores
+
+
+    def editar_horario_visual(self):
+
+        from tkinter import StringVar, BooleanVar
+        from datetime import datetime
+        import unicodedata
+
+        if not hasattr(self, "area"):
+
+            print(
+                "El editor requiere la interfaz gráfica."
+            )
+
+            return
+
+        if getattr(self, "_motor_en_curso", False):
+
+            print("Espere a que finalice el motor.")
+
+            return
+
+        propuesta = getattr(
+            self,
+            "_propuesta_motor",
+            None
+        )
+
+        if (
+            not propuesta
+            or not propuesta[1].get("filas")
+            or propuesta[1]["estado"] not in (
+                "FEASIBLE",
+                "OPTIMAL",
+                "VALIDADO_MANUAL"
+            )
+        ):
+
+            print(
+                "Primero genere o cargue "
+                "una propuesta válida."
+            )
+
+            return
+
+        entrada, base = propuesta
+
+        filas = base["filas"]
+
+        indice = {
+            (f["demanda_id"], f["bloque_id"]): f
+            for f in filas
+        }
+
+        F, G, D, E, M = (
+            entrada[k]
+            for k in (
+                "franjas",
+                "grupos",
+                "docentes",
+                "espacios",
+                "materias"
+            )
+        )
+
+        pendientes = {}
+        seleccion = {}
+
+        ctk = self.ctk
+
+        # =========================================
+        # 2. VENTANA DEL EDITOR MANUAL
+        # =========================================
+
+        ventana = ctk.CTkToplevel(
+            self.ventana
+        )
+
+        ventana.title(
+            "AsignaDoc · Editor manual"
+        )
+
+        ventana.geometry("920x720")
+        ventana.transient(self.ventana)
+
+        area = ctk.CTkScrollableFrame(
+            ventana,
+            fg_color="#FFFFFF"
+        )
+
+        area.pack(
+            fill="both",
+            expand=True,
+            padx=12,
+            pady=12
+        )
+
+        def rotulo(texto):
+
+            ctk.CTkLabel(
+                area,
+                text=texto,
+                text_color=self.colores["texto"]
+            ).pack(
+                anchor="w",
+                padx=14,
+                pady=(8, 3)
+            )
+
+        def opcion(var, values, command=None):
+
+            w = ctk.CTkOptionMenu(
+                area,
+                variable=var,
+                values=values,
+                command=command,
+                fg_color=self.colores["verde"]
+            )
+
+            w.pack(
+                fill="x",
+                padx=14,
+                pady=3
+            )
+
+            return w
+
+        def boton(texto, command):
+
+            w = ctk.CTkButton(
+                area,
+                text=texto,
+                command=command,
+                fg_color=self.colores["verde"]
+            )
+
+            w.pack(
+                fill="x",
+                padx=14,
+                pady=4
+            )
+
+            return w
+
+        def normal(t):
+
+            return "".join(
+                c for c in unicodedata.normalize(
+                    "NFKD",
+                    str(t).casefold()
+                )
+                if not unicodedata.combining(c)
+            )
+
+        def hora(m):
+
+            return (
+                f"{int(m) // 60:02d}:"
+                f"{int(m) % 60:02d}"
+            )
+
+        def materia(m):
+
+            return M.get(
+                m,
+                f"Materia ID {m}"
+            )
+
+        def descripcion(k, f):
+
+            return (
+                f"{G[f['grupo_id']]['nombre']} · "
+                f"{DIAS[f['dia']]} "
+                f"{hora(f['inicio_min'])}–"
+                f"{hora(f['fin_min'])} · "
+                + " / ".join(
+                    materia(m)
+                    for m in f["materia_ids"]
+                )
+                + f" · ID {k[0]}/{k[1]}"
+            )
+
+        rotulo(
+            "Editor de bloques completos · cambios en borrador"
+        )
+
+        rotulo("Filtrar sección")
+
+        grupos = {
+            "Todas las secciones": None
+        }
+
+        grupos.update({
+            f"{g['nombre']} · {g['turno']} · ID {i}": i
+            for i, g in G.items()
+        })
+
+        grupo_var = StringVar(
+            master=ventana,
+            value="Todas las secciones"
+        )
+
+        grupo_selector = opcion(
+            grupo_var,
+            list(grupos)
+        )
+
+        buscar = ctk.CTkEntry(
+            area,
+            placeholder_text=(
+                "Buscar grupo, docente, asignatura o día"
+            )
+        )
+
+        buscar.pack(
+            fill="x",
+            padx=14,
+            pady=6
+        )
+
+        rotulo("Bloque a modificar")
+
+        bloque_var = StringVar(
+            master=ventana,
+            value="Seleccione"
+        )
+
+        bloque_selector = opcion(
+            bloque_var,
+            ["Seleccione"]
+        )
+
+        detalle = ctk.CTkLabel(
+            area,
+            text="",
+            wraplength=760,
+            justify="left",
+            text_color=self.colores["texto"]
+        )
+
+        detalle.pack(
+            fill="x",
+            padx=14,
+            pady=6
+        )
+
+        dia_var = StringVar(
+            master=ventana,
+            value=DIAS[min(DIAS)]
+        )
+
+        franja_var = StringVar(
+            master=ventana,
+            value="Seleccione"
+        )
+
+        rotulo("Día de destino")
+
+        opcion(
+            dia_var,
+            list(DIAS.values())
+        )
+
+        rotulo("Primera franja del bloque")
+
+        franja_selector = opcion(
+            franja_var,
+            ["Seleccione"]
+        )
+
+        recursos_panel = ctk.CTkFrame(
+            area,
+            fg_color="#F4F7F9"
+        )
+
+        recursos_panel.pack(
+            fill="x",
+            padx=14,
+            pady=6
+        )
+
+        roles = []
+        mapa_franjas = {}
+        mapa_bloques = {}
+
+        alerta = BooleanVar(
+            master=ventana,
+            value=True
+        )
+
+        # =========================================
+        # 3. REPORTE DE VALIDACIÓN
+        # =========================================
+
+        def refrescar_reporte(
+            errores=None,
+            extra=""
+        ):
+
+            if errores is None:
+
+                _, errores = self.previsualizar_movimientos_motor(
+                    entrada,
+                    filas,
+                    pendientes
+                )
+
+            textos = [
+                f"Movimientos preparados: {len(pendientes)}"
+            ]
+
+            for k, c in pendientes.items():
+
+                f = indice[k]
+
+                textos.append(
+                    f"{descripcion(k, f)} → "
+                    f"{DIAS[c['dia']]} · "
+                    f"franja {c['franja_inicio']}"
+                )
+
+                textos.append(
+                    "Espacios: "
+                    + " / ".join(
+                        E[e]["nombre"]
+                        for e in c["espacio_ids"]
+                    )
+                )
+
+            textos.append("")
+
+            if extra:
+
+                textos.append(extra)
+
+            if errores:
+
+                textos.append(
+                    f"Bloqueantes: {len(errores)}"
+                )
+
+                textos.extend(errores)
+
+            elif pendientes:
+
+                textos.append(
+                    "VALIDADO: el conjunto conserva "
+                    "todas las restricciones."
+                )
+
+            else:
+
+                textos.append(
+                    "Sin movimientos. Puede preparar "
+                    "varios antes de aplicar."
+                )
+
+            reporte.configure(
+                state="normal"
+            )
+
+            reporte.delete(
+                "1.0",
+                "end"
+            )
+
+            reporte.insert(
+                "1.0",
+                chr(10).join(textos)
+            )
+
+            reporte.configure(
+                state="disabled"
+            )
+
+            aplicar_btn.configure(
+                state=(
+                    "normal"
+                    if pendientes and not errores
+                    else "disabled"
+                )
+            )
+
+        # =========================================
+        # 4. SELECCIÓN DE BLOQUES Y ESPACIOS
+        # =========================================
+
+        def cargar_bloque(_=None):
+
+            roles.clear()
+            mapa_franjas.clear()
+            seleccion.clear()
+
+            for w in recursos_panel.winfo_children():
+
+                w.destroy()
+
+            k = mapa_bloques.get(
+                bloque_var.get()
+            )
+
+            if k is None:
+
+                detalle.configure(
+                    text="No hay bloques que coincidan."
+                )
+
+                franja_selector.configure(
+                    values=["Seleccione"]
+                )
+
+                franja_var.set("Seleccione")
+
+                return
+
+            f = indice[k]
+
+            c = pendientes.get(k, f)
+
+            seleccion["k"] = k
+
+            dia_var.set(
+                DIAS[c["dia"]]
+            )
+
+            j = f["jornada_id"]
+            h = f["duracion"]
+
+            for n in range(1, 10 - h):
+
+                if all(
+                    (j, s) in F
+                    for s in range(n, n + h)
+                ):
+
+                    etiqueta = (
+                        f"Franja {n} · "
+                        f"{hora(F[j, n][0])}–"
+                        f"{hora(F[j, n + h - 1][1])}"
+                    )
+
+                    mapa_franjas[etiqueta] = n
+
+            franja_selector.configure(
+                values=(
+                    list(mapa_franjas)
+                    or ["Seleccione"]
+                )
+            )
+
+            franja_var.set(
+                next(
+                    (
+                        t for t, n in mapa_franjas.items()
+                        if n == c["franja_inicio"]
+                    ),
+                    "Seleccione"
+                )
+            )
+
+            detalle.configure(
+                text=(
+                    f"{h} horas · {f['regla']} · "
+                    + " / ".join(
+                        D[d]["nombre"]
+                        for d in f["docente_ids"]
+                    )
+                )
+            )
+
+            bl = entrada["demandas"][
+                k[0]
+            ]["bloques"][k[1]]
+
+            for rol, candidatos in enumerate(
+                bl["espacios"]
+            ):
+
+                mapa = {
+                    f"{E[e]['nombre']} · ID {e}": e
+                    for e in candidatos
+                }
+
+                var = StringVar(
+                    master=ventana,
+                    value=next(
+                        (
+                            t for t, e in mapa.items()
+                            if e == c["espacio_ids"][rol]
+                        ),
+                        "Seleccione"
+                    )
+                )
+
+                ctk.CTkLabel(
+                    recursos_panel,
+                    text=(
+                        f"{materia(f['materia_ids'][rol])} · "
+                        f"{D[f['docente_ids'][rol]]['nombre']}"
+                    ),
+                    text_color=self.colores["texto"],
+                    wraplength=760
+                ).pack(
+                    anchor="w",
+                    padx=12,
+                    pady=(8, 3)
+                )
+
+                ctk.CTkOptionMenu(
+                    recursos_panel,
+                    variable=var,
+                    values=list(mapa) or ["Seleccione"],
+                    fg_color=self.colores["verde"]
+                ).pack(
+                    fill="x",
+                    padx=12,
+                    pady=4
+                )
+
+                roles.append(
+                    (var, mapa)
+                )
+
+        def actualizar_bloques(_=None):
+
+            anterior = mapa_bloques.get(
+                bloque_var.get()
+            )
+
+            mapa_bloques.clear()
+
+            gid = grupos[
+                grupo_var.get()
+            ]
+
+            termino = normal(
+                buscar.get()
+            )
+
+            for k, f in sorted(
+                indice.items(),
+                key=lambda p: (
+                    G[p[1]["grupo_id"]]["nombre"],
+                    p[1]["dia"],
+                    p[1]["inicio_min"]
+                )
+            ):
+
+                etiqueta = descripcion(k, f)
+
+                contenido = (
+                    etiqueta
+                    + " "
+                    + " ".join(
+                        D[d]["nombre"]
+                        for d in f["docente_ids"]
+                    )
+                )
+
+                if (
+                    (gid is None or f["grupo_id"] == gid)
+                    and termino in normal(contenido)
+                ):
+
+                    mapa_bloques[etiqueta] = k
+
+            valores = list(mapa_bloques)
+
+            bloque_selector.configure(
+                values=valores or ["Sin coincidencias"]
+            )
+
+            bloque_var.set(
+                next(
+                    (
+                        t for t, k in mapa_bloques.items()
+                        if k == anterior
+                    ),
+                    valores[0]
+                    if valores
+                    else "Sin coincidencias"
+                )
+            )
+
+            cargar_bloque()
+
+        # =========================================
+        # 5. PREPARAR O RETIRAR MOVIMIENTOS
+        # =========================================
+
+        def preparar():
+
+            k = seleccion.get("k")
+
+            if (
+                k is None
+                or franja_var.get() not in mapa_franjas
+            ):
+
+                self.messagebox.showwarning(
+                    "Movimiento",
+                    "Seleccione bloque y franja.",
+                    parent=ventana
+                )
+
+                return
+
+            if any(
+                var.get() not in mapa
+                for var, mapa in roles
+            ):
+
+                self.messagebox.showwarning(
+                    "Movimiento",
+                    "Seleccione todos los espacios.",
+                    parent=ventana
+                )
+
+                return
+
+            dia = next(
+                d for d, t in DIAS.items()
+                if t == dia_var.get()
+            )
+
+            c = dict(
+                dia=dia,
+                franja_inicio=mapa_franjas[
+                    franja_var.get()
+                ],
+                espacio_ids=tuple(
+                    mapa[var.get()]
+                    for var, mapa in roles
+                )
+            )
+
+            f = indice[k]
+
+            if (
+                c["dia"],
+                c["franja_inicio"],
+                c["espacio_ids"]
+            ) == (
+                f["dia"],
+                f["franja_inicio"],
+                tuple(f["espacio_ids"])
+            ):
+
+                pendientes.pop(k, None)
+
+            else:
+
+                pendientes[k] = c
+
+            refrescar_reporte()
+
+        def quitar():
+
+            pendientes.pop(
+                seleccion.get("k"),
+                None
+            )
+
+            cargar_bloque()
+            refrescar_reporte()
+
+        def cancelar_pendientes():
+
+            pendientes.clear()
+
+            cargar_bloque()
+            refrescar_reporte()
+
+        def cerrar():
+
+            if pendientes and not self.messagebox.askyesno(
+                "Cambios sin aplicar",
+                "¿Descartar los movimientos preparados?",
+                parent=ventana
+            ):
+
+                return
+
+            ventana.destroy()
+
+        # =========================================
+        # 6. APLICAR SOLAMENTE MOVIMIENTOS VÁLIDOS
+        # =========================================
+
+        def aplicar():
+
+            if (
+                getattr(self, "_propuesta_motor", None)
+                is not propuesta
+                or getattr(self, "_motor_en_curso", False)
+            ):
+
+                self.messagebox.showwarning(
+                    "Propuesta modificada",
+                    "Vuelva a abrir el editor.",
+                    parent=ventana
+                )
+
+                return
+
+            nuevas, errores = self.previsualizar_movimientos_motor(
+                entrada,
+                filas,
+                pendientes
+            )
+
+            if errores or not pendientes:
+
+                refrescar_reporte(errores)
+
+                return
+
+            if not self.messagebox.askyesno(
+                "Aplicar lote",
+                "¿Confirmar el conjunto de movimientos validados?",
+                parent=ventana
+            ):
+
+                return
+
+            try:
+
+                actual = self.preparar_entrada_motor(
+                    entrada["anio"]
+                )
+
+                if (
+                    actual["errores"]
+                    or self.huella_entrada_motor(actual)
+                    != self.huella_entrada_motor(entrada)
+                ):
+
+                    refrescar_reporte(
+                        actual["errores"]
+                        or [
+                            "La configuración académica cambió. "
+                            "Genere una propuesta nueva."
+                        ]
+                    )
+
+                    return
+
+            except Exception as error:
+
+                self.messagebox.showerror(
+                    "Validación Oracle",
+                    str(error),
+                    parent=ventana
+                )
+
+                return
+
+            # Recalcular las alertas de transición.
+
+            avisos = list(
+                actual["alertas"]
+            )
+
+            turnos_ocupados = set()
+
+            for f in nuevas:
+
+                j = f["jornada_id"]
+
+                for d in f["docente_ids"]:
+
+                    for n in range(
+                        f["franja_inicio"],
+                        f["franja_inicio"] + f["duracion"]
+                    ):
+
+                        turnos_ocupados.add(
+                            (
+                                d,
+                                f["dia"],
+                                F[j, n][2],
+                                n
+                            )
+                        )
+
+            if alerta.get():
+
+                for d, dia, t, n in sorted(turnos_ocupados):
+
+                    if (
+                        t == "MATUTINA"
+                        and n == 8
+                        and (
+                            d,
+                            dia,
+                            "VESPERTINA",
+                            1
+                        ) in turnos_ocupados
+                    ):
+
+                        avisos.append(
+                            f"{D[d]['nombre']} · "
+                            f"{DIAS[dia]}: "
+                            "8ª matutina y 1ª vespertina."
+                        )
+
+            # Registrar el historial de movimientos.
+
+            cambios_log = []
+
+            for k, c in pendientes.items():
+
+                f = indice[k]
+
+                cambios_log.append(
+                    dict(
+                        demanda_id=k[0],
+                        bloque_id=k[1],
+                        anterior=dict(
+                            dia=f["dia"],
+                            franja_inicio=f["franja_inicio"],
+                            espacio_ids=list(f["espacio_ids"])
+                        ),
+                        nuevo=dict(c)
+                    )
+                )
+
+            nueva = dict(base)
+
+            # Una edición manual no conserva
+            # la certificación matemática anterior.
+
+            for k in (
+                "almacenado_id",
+                "version",
+                "objetivo",
+                "cota",
+                "comparacion"
+            ):
+
+                nueva.pop(k, None)
+
+            nueva.update(
+                estado="VALIDADO_MANUAL",
+                modo="MANUAL",
+                filas=nuevas,
+                errores=[],
+                alertas=avisos,
+                segundos=0
+            )
+
+            nueva["ediciones_manuales"] = list(
+                base.get("ediciones_manuales", [])
+            ) + [
+                dict(
+                    fecha=datetime.now().astimezone().isoformat(
+                        timespec="seconds"
+                    ),
+                    estado_anterior=base["estado"],
+                    movimientos=cambios_log
+                )
+            ]
+
+            if base.get("almacenado_id") is not None:
+
+                nueva["version_origen"] = dict(
+                    id=base["almacenado_id"],
+                    version=base["version"]
+                )
+
+            historial = getattr(
+                self,
+                "_historial_edicion_motor",
+                []
+            )
+
+            if (
+                not historial
+                or historial[-1][0] is not base
+            ):
+
+                historial = []
+
+            historial.append(
+                (nueva, propuesta)
+            )
+
+            self._historial_edicion_motor = historial
+
+            self._propuesta_motor = (
+                entrada,
+                nueva
+            )
+
+            pendientes.clear()
+
+            self.messagebox.showinfo(
+                "Cambios aplicados",
+                "Horario validado manualmente. "
+                "No se ha guardado ni publicado en Oracle.",
+                parent=ventana
+            )
+
+            ventana.destroy()
+
+        # =========================================
+        # 7. CONTROLES FINALES DEL EDITOR
+        # =========================================
+
+        boton(
+            "Preparar movimiento y validar",
+            preparar
+        )
+
+        boton(
+            "Quitar movimiento del bloque seleccionado",
+            quitar
+        )
+
+        boton(
+            "Limpiar todos los movimientos pendientes",
+            cancelar_pendientes
+        )
+
+        ctk.CTkCheckBox(
+            area,
+            text="Alertar transición entre jornadas",
+            variable=alerta
+        ).pack(
+            anchor="w",
+            padx=14,
+            pady=6
+        )
+
+        reporte = ctk.CTkTextbox(
+            area,
+            height=220,
+            wrap="word"
+        )
+
+        reporte.pack(
+            fill="both",
+            padx=14,
+            pady=8
+        )
+
+        aplicar_btn = boton(
+            "Aplicar conjunto de movimientos",
+            aplicar
+        )
+
+        boton(
+            "Cerrar editor",
+            cerrar
+        )
+
+        grupo_selector.configure(
+            command=actualizar_bloques
+        )
+
+        bloque_selector.configure(
+            command=cargar_bloque
+        )
+
+        buscar.bind(
+            "<KeyRelease>",
+            actualizar_bloques
+        )
+
+        ventana.protocol(
+            "WM_DELETE_WINDOW",
+            cerrar
+        )
+
+        actualizar_bloques()
+        refrescar_reporte()
+
+        ventana.wait_visibility()
+        ventana.grab_set()
+
+        self.ventana.wait_window(ventana)
+
+
+    def deshacer_edicion_motor_visual(self):
+
+        if getattr(self, "_motor_en_curso", False):
+
+            print("Espere a que finalice el motor.")
+
+            return
+
+        historial = getattr(
+            self,
+            "_historial_edicion_motor",
+            []
+        )
+
+        propuesta = getattr(
+            self,
+            "_propuesta_motor",
+            None
+        )
+
+        if (
+            not historial
+            or not propuesta
+            or historial[-1][0] is not propuesta[1]
+        ):
+
+            print(
+                "No hay una edición reciente "
+                "que pueda deshacerse."
+            )
+
+            return
+
+        if not confirmar(
+            "¿Deshacer el último lote manual en memoria? "
+            "Las versiones guardadas en Oracle no se eliminarán."
+        ):
+
+            return
+
+        _, anterior = historial.pop()
+
+        self._propuesta_motor = anterior
+
+        print(
+            "Último lote deshecho. "
+            "Consulte la propuesta o cuadrícula."
         )
 
 
@@ -3329,10 +4451,7 @@ class SistemaEscuelaConsola:
 
         if (
             not propuesta
-            or propuesta[1]["estado"] not in (
-                "FEASIBLE",
-                "OPTIMAL"
-            )
+            or propuesta[1]["estado"] not in ("FEASIBLE","OPTIMAL","VALIDADO_MANUAL")
             or not propuesta[1]["filas"]
         ):
 
@@ -3550,7 +4669,7 @@ class SistemaEscuelaConsola:
                         """,
                             p=entrada["periodo_id"],
                             v=version,
-                            e=res["estado"],
+                            e=(None if res["estado"]=="VALIDADO_MANUAL" else res["estado"]),
                             hu=huella,
                             hp=huella_propuesta,
                             instantanea=datos_json,
@@ -3738,7 +4857,7 @@ class SistemaEscuelaConsola:
                            p.anio,
                            h.version,
                            h.fecha_creacion,
-                           h.estado_solver,
+                           NVL(h.estado_solver,'VALIDADO_MANUAL'),
                            (
                                SELECT COUNT(*)
                                FROM horario_bloques b
@@ -3863,6 +4982,12 @@ class SistemaEscuelaConsola:
                 snap = leer_clob(instantanea)
 
                 res = leer_clob(resumen)
+                if estado is None:
+                    if res.get("estado")!="VALIDADO_MANUAL" or res.get("modo")!="MANUAL":
+                        raise RuntimeError("Origen manual histórico incorrecto.")
+                    estado="VALIDADO_MANUAL"
+                elif res.get("estado")!=estado:
+                    raise RuntimeError("Estado histórico inconsistente.")
 
                 cur.execute("""
                     SELECT b.demanda_indice,
@@ -3965,7 +5090,7 @@ class SistemaEscuelaConsola:
             entrada["periodo_id"] != periodo
             or self.huella_entrada_motor(entrada) != hu
             or comprobacion != hp
-            or estado not in ("FEASIBLE", "OPTIMAL")
+            or estado not in ("FEASIBLE","OPTIMAL","VALIDADO_MANUAL")
         ):
 
             print(
@@ -4046,10 +5171,7 @@ class SistemaEscuelaConsola:
         if (
             not propuesta
             or not propuesta[1].get("filas")
-            or propuesta[1]["estado"] not in (
-                "FEASIBLE",
-                "OPTIMAL"
-            )
+            or propuesta[1]["estado"] not in ("FEASIBLE","OPTIMAL","VALIDADO_MANUAL")
         ):
 
             self.mostrar_resultado_visual(
@@ -5237,10 +6359,7 @@ class SistemaEscuelaConsola:
         if (
             not propuesta
             or not propuesta[1].get("filas")
-            or propuesta[1]["estado"] not in (
-                "FEASIBLE",
-                "OPTIMAL"
-            )
+            or propuesta[1]["estado"] not in ("FEASIBLE","OPTIMAL","VALIDADO_MANUAL")
         ):
 
             print(
@@ -5514,6 +6633,10 @@ class SistemaEscuelaConsola:
                 )
             ]
 
+            if base.get("ediciones_manuales"):
+                nueva["ediciones_manuales"]=list(base["ediciones_manuales"])
+            if base.get("almacenado_id") is not None:
+                nueva["version_origen"]=dict(id=base["almacenado_id"],version=base["version"])
             self._propuesta_motor = (
                 entrada,
                 nueva
@@ -6508,6 +7631,8 @@ class SistemaEscuelaConsola:
                 "optimalidad no demostrada."
             )
 
+        if res["estado"]=="VALIDADO_MANUAL":
+            resumen += " · Validación manual; no certifica optimalidad CP-SAT."
         if res["estado"] == "OPTIMAL":
 
             resumen += (
