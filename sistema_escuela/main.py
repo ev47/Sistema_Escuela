@@ -2874,7 +2874,7 @@ class SistemaEscuelaConsola:
         return nuevas, errores
 
 
-    def editar_horario_visual(self):
+    def editar_horario_visual(self, bloque_inicial=None, movimientos_iniciales=None, propuesta_esperada=None):
 
         from tkinter import StringVar, BooleanVar
         from datetime import datetime
@@ -2937,7 +2937,107 @@ class SistemaEscuelaConsola:
             )
         )
 
+        # Entrada opcional desde la cuadrícula.
+
         pendientes = {}
+
+        try:
+
+            if (
+                propuesta_esperada is not None
+                and propuesta_esperada is not propuesta
+            ):
+                raise ValueError(
+                    "La propuesta cambió. Actualice la cuadrícula."
+                )
+
+            if (
+                bloque_inicial is not None
+                and bloque_inicial not in indice
+            ):
+                raise ValueError(
+                    "El bloque seleccionado ya no existe."
+                )
+
+            if movimientos_iniciales is not None:
+
+                if not isinstance(movimientos_iniciales, dict):
+                    raise ValueError(
+                        "Formato de movimientos incorrecto."
+                    )
+
+                for k, c in movimientos_iniciales.items():
+
+                    if k not in indice or not isinstance(c, dict):
+                        raise ValueError(
+                            "Movimiento de bloque desconocido."
+                        )
+
+                    f = indice[k]
+
+                    dia = c["dia"]
+                    n = c["franja_inicio"]
+
+                    espacios = tuple(c["espacio_ids"])
+
+                    j = f["jornada_id"]
+                    h = f["duracion"]
+
+                    if (
+                        dia not in DIAS
+                        or type(n) is not int
+                        or not 1 <= n <= 8
+                        or n + h - 1 > 8
+                        or any(
+                            (j, s) not in F
+                            for s in range(n, n + h)
+                        )
+                    ):
+                        raise ValueError(
+                            "El bloque no cabe en el destino."
+                        )
+
+                    candidatos = entrada["demandas"][
+                        k[0]
+                    ]["bloques"][k[1]]["espacios"]
+
+                    if (
+                        len(espacios) != len(candidatos)
+                        or any(
+                            e not in opciones or e not in E
+                            for e, opciones in zip(
+                                espacios, candidatos
+                            )
+                        )
+                    ):
+                        raise ValueError(
+                            "Espacios incompatibles con el bloque."
+                        )
+
+                    if (
+                        dia,
+                        n,
+                        espacios
+                    ) != (
+                        f["dia"],
+                        f["franja_inicio"],
+                        tuple(f["espacio_ids"])
+                    ):
+                        pendientes[k] = dict(
+                            dia=dia,
+                            franja_inicio=n,
+                            espacio_ids=espacios
+                        )
+
+        except (ValueError, KeyError, TypeError) as error:
+
+            self.messagebox.showwarning(
+                "Movimiento inicial",
+                str(error),
+                parent=self.ventana
+            )
+
+            return
         seleccion = {}
 
         ctk = self.ctk
@@ -3397,9 +3497,7 @@ class SistemaEscuelaConsola:
 
         def actualizar_bloques(_=None):
 
-            anterior = mapa_bloques.get(
-                bloque_var.get()
-            )
+            anterior = mapa_bloques.get(bloque_var.get()) or bloque_inicial
 
             mapa_bloques.clear()
 
