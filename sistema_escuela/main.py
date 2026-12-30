@@ -2752,6 +2752,7 @@ class SistemaEscuelaConsola:
             "HORARIOS GUARDADOS",
 
             [
+                ("Diagnóstico del motor", self.diagnostico_motor_visual),
                 (
                     "Ver horario semanal",
                     self.ver_horario
@@ -2773,6 +2774,910 @@ class SistemaEscuelaConsola:
                     self.ver_carga
                 )
             ]
+        )
+
+
+    def preparar_entrada_motor(self, anio=None):
+
+        from collections import defaultdict, Counter
+        import unicodedata
+
+        resultado = dict(
+            anio=anio,
+            periodo_id=None,
+            demandas=[],
+            docentes={},
+            grupos={},
+            franjas={},
+            espacios={},
+            disponibilidad={},
+            errores=[],
+            alertas=[],
+            registros=0
+        )
+
+        errores = resultado["errores"]
+        alertas = resultado["alertas"]
+
+        def fallo(mensaje):
+            errores.append(mensaje)
+
+        def entero(x):
+            if x is None or int(x) != x:
+                raise ValueError(
+                    "Se esperaba un número entero"
+                )
+            return int(x)
+
+        def bandera(x):
+            s = str(x).strip().upper()
+
+            if s in ("1", "S", "SI", "SÍ", "TRUE"):
+                return True
+
+            if s in ("0", "N", "NO", "FALSE"):
+                return False
+
+            raise ValueError("Indicador inválido")
+
+        def normal(texto):
+            return " ".join(
+                "".join(
+                    c for c in unicodedata.normalize(
+                        "NFKD",
+                        str(texto).casefold()
+                    )
+                    if not unicodedata.combining(c)
+                ).split()
+            )
+
+        conexion = self.conexion_academica()
+
+        tablas = {
+            "CONFIG_DOCENTES_PERIODO",
+            "DISPONIBILIDAD_DOCENTE_FRANJA",
+            "TIPOS_ESPACIO",
+            "ESPACIOS_FISICOS",
+            "REGLAS_MATERIA_PERIODO",
+            "MODULOS_DOBLES_PERIODO"
+        }
+
+        # =========================================
+        # 1. LECTURA DE DATOS REALES DESDE ORACLE
+        # =========================================
+
+        with self.repo.transaccion(escritura=False):
+            with conexion.cursor() as cur:
+
+                cur.execute(
+                    "SELECT table_name FROM user_tables"
+                )
+
+                faltan = tablas - {
+                    r[0] for r in cur.fetchall()
+                }
+
+                cur.execute(
+                    "SELECT view_name FROM user_views"
+                )
+
+                faltan |= {
+                    "VW_CARGA_ACADEMICA",
+                    "VW_FRANJAS_ACADEMICAS"
+                } - {
+                    r[0] for r in cur.fetchall()
+                }
+
+                if faltan:
+                    fallo(
+                        "Objetos pendientes en Oracle: "
+                        + ", ".join(sorted(faltan))
+                    )
+                    return resultado
+
+                cur.execute("""
+                    SELECT id, anio
+                    FROM periodos_academicos
+                    WHERE estado = 'ACTIVO'
+                """)
+
+                periodos = [
+                    r for r in cur.fetchall()
+                    if anio is None or r[1] == anio
+                ]
+
+                if len(periodos) != 1:
+                    fallo(
+                        "Debe seleccionarse un único "
+                        "periodo académico activo."
+                    )
+                    return resultado
+
+                periodo, anio = periodos[0]
+
+                resultado.update(
+                    periodo_id=periodo,
+                    anio=anio
+                )
+
+                def leer(sql, **params):
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+
+                fuente = leer("""
+                    SELECT v.id,
+                           v.grupo_id,
+                           g.nombre,
+                           g.jornada_id,
+                           j.turno,
+                           v.grado,
+                           c.modalidad_id,
+                           v.seccion,
+                           v.jornada,
+                           v.materia_id,
+                           m.nombre,
+                           v.docente_id,
+                           d.nombre,
+                           v.horas_clase
+                    FROM vw_carga_academica v
+                    JOIN carga_academica c
+                        ON c.id = v.id
+                    LEFT JOIN grupos g
+                        ON g.id = v.grupo_id
+                    LEFT JOIN jornadas_config j
+                        ON j.id = g.jornada_id
+                    LEFT JOIN materias m
+                        ON m.id = v.materia_id
+                    LEFT JOIN docentes d
+                        ON d.id = v.docente_id
+                    WHERE v.anio = :a
+                    ORDER BY v.id
+                """, a=anio)
+
+                contratos = leer("""
+                    SELECT docente_id,
+                           horas_pagadas,
+                           tipo_docente,
+                           permitir_sobrecarga
+                    FROM config_docentes_periodo
+                    WHERE periodo_id = :p
+                """, p=periodo)
+
+                disponibilidad = leer("""
+                    SELECT docente_id,
+                           jornada_id,
+                           dia,
+                           numero_franja,
+                           disponible,
+                           inicio_min,
+                           fin_min
+                    FROM disponibilidad_docente_franja
+                    WHERE periodo_id = :p
+                """, p=periodo)
+
+                franjas = leer("""
+                    SELECT jornada_id,
+                           turno,
+                           numero_franja,
+                           inicio_min,
+                           fin_min
+                    FROM vw_franjas_academicas
+                    WHERE anio = :a
+                """, a=anio)
+
+                reglas = leer("""
+                    SELECT materia_id,
+                           grado,
+                           modalidad_id,
+                           tipo_regla,
+                           tipo_espacio_id
+                    FROM reglas_materia_periodo
+                    WHERE periodo_id = :p
+                """, p=periodo)
+
+                pares = leer("""
+                    SELECT grupo_id,
+                           materia_hogar_id,
+                           docente_hogar_id,
+                           tipo_hogar_id,
+                           materia_multiple_id,
+                           docente_multiple_id,
+                           tipo_multiple_id
+                    FROM modulos_dobles_periodo
+                    WHERE periodo_id = :p
+                """, p=periodo)
+
+                tipos = dict(leer("""
+                    SELECT id, clase
+                    FROM tipos_espacio
+                """))
+
+                espacios = leer("""
+                    SELECT id, nombre, tipo_id
+                    FROM espacios_fisicos
+                    WHERE estado = 'ACTIVO'
+                """)
+
+        resultado["registros"] = len(fuente)
+
+        if not fuente:
+            fallo(
+                "No existe carga académica importada "
+                "para este periodo."
+            )
+
+        F, G, D, E, A = (
+            resultado[k]
+            for k in (
+                "franjas",
+                "grupos",
+                "docentes",
+                "espacios",
+                "disponibilidad"
+            )
+        )
+
+        # =========================================
+        # 2. JORNADAS Y ESPACIOS FÍSICOS
+        # =========================================
+
+        for j, turno, n, inicio, fin in franjas:
+
+            k = (j, n)
+
+            if k in F or not 0 <= inicio < fin <= 1440:
+                fallo(
+                    f"Franja inválida o duplicada: {k}"
+                )
+
+            F[k] = (inicio, fin, turno)
+
+        for j in {j for j, _ in F}:
+
+            secuencia = sorted(
+                (n, F[j, n])
+                for jj, n in F
+                if jj == j
+            )
+
+            if [
+                n for n, _ in secuencia
+            ] != list(range(1, 9)):
+
+                fallo(
+                    f"Jornada {j}: se requieren "
+                    "ocho franjas numeradas."
+                )
+
+            if (
+                len({
+                    f[2] for _, f in secuencia
+                }) != 1
+                or any(
+                    x[1][1] > y[1][0]
+                    for x, y in zip(
+                        secuencia,
+                        secuencia[1:]
+                    )
+                )
+            ):
+                fallo(
+                    f"Jornada {j}: franjas superpuestas "
+                    "o turnos inconsistentes."
+                )
+
+        for i, n, t in espacios:
+
+            if t not in tipos:
+                fallo(
+                    f"Espacio {i}: categoría inexistente."
+                )
+
+            E[i] = dict(
+                nombre=n,
+                tipo_id=t,
+                clase=tipos.get(t)
+            )
+
+        C = {
+            d: (h, t, s)
+            for d, h, t, s in contratos
+        }
+
+        R = {
+            (m, g, mo): (r, t)
+            for m, g, mo, r, t in reglas
+        }
+
+        P = {
+            g: tuple(p)
+            for g, *p in pares
+        }
+
+        if (
+            len(C) != len(contratos)
+            or len(R) != len(reglas)
+            or len(P) != len(pares)
+        ):
+            fallo(
+                "Hay claves duplicadas en contratos, "
+                "reglas o módulos dobles."
+            )
+
+        # =========================================
+        # 3. NORMALIZACIÓN DE CARGA ACADÉMICA
+        # =========================================
+
+        clases = defaultdict(Counter)
+        nombres = {}
+        perfiles = {}
+        vistos = set()
+        necesidad_docente = Counter()
+
+        for fila in fuente:
+
+            (
+                rid, g, gn, j, turno, grado,
+                mo, seccion, jornada, m,
+                mn, d, dn, h
+            ) = fila
+
+            if rid in vistos:
+                fallo(
+                    f"Registro de carga duplicado: {rid}"
+                )
+                continue
+
+            vistos.add(rid)
+
+            if (
+                None in (
+                    g, gn, j, turno, grado,
+                    mo, seccion, m, mn, d, dn
+                )
+                or turno != jornada
+            ):
+                fallo(
+                    f"Carga {rid}: enlaces a catálogos "
+                    "incompletos o jornada distinta."
+                )
+                continue
+
+            try:
+
+                h = entero(h)
+
+                if h <= 0:
+                    raise ValueError()
+
+            except (ValueError, TypeError, OverflowError):
+                fallo(
+                    f"Carga {rid}: horas no válidas."
+                )
+                continue
+
+            perfil = (grado, mo, seccion, j)
+
+            grupo = dict(
+                nombre=gn,
+                jornada_id=j,
+                turno=turno,
+                grado=grado,
+                modalidad_id=mo,
+                seccion=seccion
+            )
+
+            if g in G and G[g] != grupo:
+                fallo(
+                    f"Grupo {g}: perfiles incompatibles."
+                )
+
+            if (
+                perfil in perfiles
+                and perfiles[perfil] != g
+            ):
+                fallo(
+                    f"Sección {seccion}: más de un grupo "
+                    "para el mismo perfil."
+                )
+
+            G[g] = grupo
+            perfiles[perfil] = g
+            nombres[d] = dn
+
+            necesidad_docente[d, j] += h
+            clases[g, m][d] += h
+
+            regla = R.get((m, grado, mo))
+            obligatoria = None
+            n = normal(mn)
+
+            if (
+                n == "ciencias naturales"
+                or (
+                    n == "tecnologia"
+                    and grado in (7, 8, 9)
+                )
+            ):
+                obligatoria = "LABORATORIO"
+
+            if (
+                grado == 7
+                and n.startswith(
+                    ("modulos basic", "modulo basic")
+                )
+            ):
+                obligatoria = "MODULO_DOBLE"
+
+            if obligatoria and (
+                not regla or regla[0] != obligatoria
+            ):
+                fallo(
+                    f"Grupo {g}, materia {mn}: "
+                    f"requiere regla {obligatoria}."
+                )
+
+        # =========================================
+        # 4. CONTRATACIÓN DOCENTE
+        # =========================================
+
+        for d, n in nombres.items():
+
+            try:
+
+                h, t, s = C[d]
+
+                h = entero(h)
+                t = str(t).upper()
+
+                if (
+                    h < 0
+                    or t not in ("REGULAR", "EXCLUSIVO")
+                ):
+                    raise ValueError()
+
+                D[d] = dict(
+                    nombre=n,
+                    horas_pagadas=h,
+                    tipo=t,
+                    permitir_sobrecarga=bandera(s)
+                )
+
+            except (
+                KeyError,
+                ValueError,
+                TypeError,
+                OverflowError
+            ):
+                fallo(
+                    f"{n} (ID {d}): "
+                    "contrato ausente o inválido."
+                )
+
+        # =========================================
+        # 5. DISPONIBILIDAD Y SOBRECARGA
+        # =========================================
+
+        for d, j, dia, n, b, ini, fin in disponibilidad:
+
+            if d not in nombres:
+                continue
+
+            if (
+                dia not in DIAS
+                or (j, n) not in F
+                or F[j, n][:2] != (ini, fin)
+            ):
+                fallo(
+                    f"Docente {d}: disponibilidad "
+                    f"desactualizada en jornada {j}, "
+                    f"día {dia}, franja {n}."
+                )
+                continue
+
+            k = (d, j, dia, n)
+
+            if k in A:
+                fallo(
+                    f"Disponibilidad duplicada: {k}"
+                )
+
+            try:
+                A[k] = bandera(b)
+
+            except ValueError:
+                fallo(
+                    f"Disponibilidad inválida: {k}"
+                )
+
+        for d, j in necesidad_docente:
+
+            esperadas = [
+                (d, j, dia, n)
+                for jj, n in F
+                if jj == j
+                for dia in DIAS
+            ]
+
+            if (
+                not esperadas
+                or any(k not in A for k in esperadas)
+            ):
+                fallo(
+                    f"Docente {d}, jornada {j}: "
+                    "disponibilidad incompleta."
+                )
+
+            cupo = sum(
+                A.get(k, False)
+                for k in esperadas
+            )
+
+            if necesidad_docente[d, j] > cupo:
+
+                fallo(
+                    f"Docente {d}, jornada {j}: "
+                    f"requiere {necesidad_docente[d, j]} "
+                    f"horas y dispone de {cupo}."
+                )
+
+        totales = Counter()
+
+        for (d, j), h in necesidad_docente.items():
+            totales[d] += h
+
+        for d, total in totales.items():
+
+            if d in D:
+
+                c = D[d]
+
+                if total > c["horas_pagadas"]:
+
+                    msj = (
+                        f"{c['nombre']}: "
+                        f"{total} horas requeridas / "
+                        f"{c['horas_pagadas']} pagadas."
+                    )
+
+                    if c["permitir_sobrecarga"]:
+
+                        alertas.append(
+                            "Sobrecarga autorizada: " + msj
+                        )
+
+                    else:
+
+                        fallo(
+                            "Sobrecarga no autorizada: " + msj
+                        )
+
+        # =========================================
+        # 6. PATRONES PEDAGÓGICOS
+        # =========================================
+
+        def aulas(tipo=None):
+
+            return tuple(
+                i for i, e in E.items()
+                if (
+                    e["tipo_id"] == tipo
+                    if tipo is not None
+                    else e["clase"] == "AULA"
+                )
+            )
+
+        def bloques(
+            g,
+            materias,
+            docentes,
+            regla,
+            patrones
+        ):
+
+            for duracion, candidatos in patrones:
+
+                if any(not c for c in candidatos):
+
+                    fallo(
+                        f"Grupo {g}, materia(s) "
+                        f"{materias}: faltan espacios activos."
+                    )
+
+            resultado["demandas"].append(
+                dict(
+                    grupo_id=g,
+                    jornada_id=G[g]["jornada_id"],
+                    materia_ids=tuple(materias),
+                    docente_ids=tuple(docentes),
+                    regla=regla,
+                    bloques=[
+                        dict(
+                            duracion=h,
+                            espacios=tuple(c)
+                        )
+                        for h, c in patrones
+                    ]
+                )
+            )
+
+        dobles = defaultdict(dict)
+
+        for (g, m), ds in clases.items():
+
+            info = G[g]
+
+            regla, t = R.get(
+                (
+                    m,
+                    info["grado"],
+                    info["modalidad_id"]
+                ),
+                (None, None)
+            )
+
+            if regla == "MODULO_DOBLE":
+
+                for d, h in ds.items():
+                    dobles[g][m, d] = h
+
+                continue
+
+            if len(ds) != 1:
+
+                fallo(
+                    f"Grupo {g}, materia {m}: "
+                    "carga simple con varios docentes."
+                )
+
+                continue
+
+            d, h = next(iter(ds.items()))
+
+            if (
+                regla == "REGULAR"
+                and 1 <= h <= 5
+                and (t is None or t in tipos)
+            ):
+
+                patron = [
+                    (1, (aulas(t),))
+                ] * h
+
+            elif (
+                regla == "LABORATORIO"
+                and 2 <= h <= 6
+                and tipos.get(t) in (
+                    "TALLER",
+                    "LABORATORIO"
+                )
+            ):
+
+                patron = [
+                    (2, (aulas(t),))
+                ] + [
+                    (1, (aulas(),))
+                ] * (h - 2)
+
+            elif (
+                regla == "TALLER"
+                and h > 0
+                and h % 4 == 0
+                and tipos.get(t) == "TALLER"
+            ):
+
+                patron = [
+                    (4, (aulas(t),))
+                ] * (h // 4)
+
+            else:
+
+                fallo(
+                    f"Grupo {g}, materia {m}: "
+                    "regla, espacio o carga incompatible "
+                    f"({regla}, {h} h)."
+                )
+
+                continue
+
+            bloques(
+                g,
+                (m,),
+                (d,),
+                regla,
+                patron
+            )
+
+        # =========================================
+        # 7. MÓDULOS DOBLES DE SÉPTIMO GRADO
+        # =========================================
+
+        for g in {
+            i for i, v in G.items()
+            if v["grado"] == 7
+        } | dobles.keys():
+
+            componentes = dobles.get(g, {})
+            p = P.get(g)
+
+            if not p or len(p) != 6:
+
+                fallo(
+                    f"Grupo {g}: módulo doble "
+                    "sin emparejamiento."
+                )
+
+                continue
+
+            mh, dh, th, mm, dm, tm = p
+
+            if (
+                G[g]["grado"] != 7
+                or dh == dm
+                or th == tm
+                or componentes != {
+                    (mh, dh): 12,
+                    (mm, dm): 12
+                }
+                or tipos.get(th) != "TALLER"
+                or tipos.get(tm) != "TALLER"
+            ):
+
+                fallo(
+                    f"Grupo {g}: módulo doble "
+                    "incompatible con la carga real."
+                )
+
+                continue
+
+            bloques(
+                g,
+                (mh, mm),
+                (dh, dm),
+                "MODULO_DOBLE",
+                [
+                    (4, (aulas(th), aulas(tm)))
+                ] * 3
+            )
+
+        for g in P.keys() - dobles.keys():
+
+            fallo(
+                f"Grupo {g}: emparejamiento guardado "
+                "sin carga doble vigente."
+            )
+
+        # =========================================
+        # 8. VALIDACIÓN DE CARGAS SEMANALES
+        # =========================================
+
+        horas_grupo = Counter()
+        horas_docente_modelo = Counter()
+
+        for demanda in resultado["demandas"]:
+
+            h = sum(
+                b["duracion"]
+                for b in demanda["bloques"]
+            )
+
+            g = demanda["grupo_id"]
+
+            horas_grupo[g] += h
+
+            for d in demanda["docente_ids"]:
+                horas_docente_modelo[d] += h
+
+        for g, info in G.items():
+
+            j = info["jornada_id"]
+
+            cupo = min(
+                40,
+                len(DIAS) * sum(
+                    jj == j for jj, _ in F
+                )
+            )
+
+            if not 0 < horas_grupo[g] <= cupo:
+
+                fallo(
+                    f"Grupo {g}: {horas_grupo[g]} "
+                    f"horas estudiantiles / cupo {cupo}."
+                )
+
+        if horas_docente_modelo != totales:
+
+            fallo(
+                "Las horas docentes modeladas no "
+                "coinciden con la carga importada."
+            )
+
+        resultado["horas_grupo"] = dict(horas_grupo)
+        resultado["horas_docente"] = dict(totales)
+
+        return resultado
+
+
+    def diagnostico_motor_visual(self):
+
+        if hasattr(self, "area"):
+
+            self.encabezado_visual(
+                "Preparación del motor de horarios",
+                "Validación de datos académicos reales "
+                "antes de generar"
+            )
+
+        valor = input(
+            "Año académico "
+            "(Enter = único periodo activo): "
+        ).strip()
+
+        if valor and (
+            not valor.isdigit()
+            or not 2000 <= int(valor) <= 2100
+        ):
+
+            print("Año académico inválido.")
+            return
+
+        r = self.preparar_entrada_motor(
+            int(valor) if valor else None
+        )
+
+        print(f"Periodo: {r['anio'] or 'Sin seleccionar'}")
+        print(f"Registros importados: {r['registros']}")
+        print(f"Grupos vinculados: {len(r['grupos'])}")
+        print(
+            "Docentes con configuración válida: "
+            f"{len(r['docentes'])}"
+        )
+        print(
+            f"Espacios físicos activos: "
+            f"{len(r['espacios'])}"
+        )
+        print(
+            f"Patrones de asignación: "
+            f"{len(r['demandas'])}"
+        )
+        print(
+            "Horas estudiantiles modeladas: "
+            f"{sum(r.get('horas_grupo', {}).values())}"
+        )
+        print(
+            "Horas docentes importadas vinculadas: "
+            f"{sum(r.get('horas_docente', {}).values())}"
+        )
+        print(
+            f"Errores bloqueantes: {len(r['errores'])}"
+        )
+        print(
+            f"Advertencias: {len(r['alertas'])}"
+        )
+
+        filas = [
+            ("ERROR", e)
+            for e in r["errores"]
+        ]
+
+        filas += [
+            ("ALERTA", a)
+            for a in r["alertas"]
+        ]
+
+        if filas:
+            tabla(
+                ("Tipo", "Diagnóstico"),
+                filas
+            )
+
+        print(
+            "ENTRADA BLOQUEADA"
+            if r["errores"]
+            else
+            "ENTRADA PREPARADA: todavía falta "
+            "resolver la factibilidad con CP-SAT."
         )
 
 
