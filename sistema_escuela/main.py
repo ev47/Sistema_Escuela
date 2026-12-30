@@ -5392,6 +5392,7 @@ class SistemaEscuelaConsola:
             "GRUPOS, JORNADAS Y BLOQUES",
 
             [
+                ("Módulos básicos dobles", self.modulos_dobles_visual),
                 ("Aulas y talleres", self.espacios_fisicos_visual),
                 (
                     "Consultar secciones importadas",
@@ -5415,6 +5416,648 @@ class SistemaEscuelaConsola:
                 )
             ]
         )
+
+
+    def modulos_dobles_visual(self):
+        from tkinter import StringVar
+        from collections import defaultdict
+
+        if not hasattr(self, "area"):
+            print("Esta opción requiere la interfaz gráfica.")
+            return
+
+        ctk = self.ctk
+        anio = 2027
+
+        self.encabezado_visual(
+            "Módulos básicos dobles",
+            "Séptimo grado · dos docentes simultáneos"
+        )
+
+        conexion = self.conexion_academica()
+
+        def leer_grupos(cur):
+            cur.execute("""
+                SELECT v.grupo_id, g.nombre,
+                       g.jornada_id, j.turno,
+                       c.modalidad_id, v.modalidad,
+                       v.seccion, v.jornada,
+                       v.materia_id, m.nombre,
+                       v.docente_id, d.nombre,
+                       r.tipo_regla, v.horas_clase
+                FROM vw_carga_academica v
+                JOIN carga_academica c ON c.id = v.id
+                LEFT JOIN grupos g ON g.id = v.grupo_id
+                LEFT JOIN jornadas_config j
+                    ON j.id = g.jornada_id
+                LEFT JOIN materias m
+                    ON m.id = v.materia_id
+                LEFT JOIN docentes d
+                    ON d.id = v.docente_id
+                LEFT JOIN reglas_materia_periodo r
+                    ON r.periodo_id = :periodo
+                    AND r.materia_id = v.materia_id
+                    AND r.grado = v.grado
+                    AND r.modalidad_id = c.modalidad_id
+                WHERE v.anio = :anio
+                AND v.grado = 7
+            """, periodo=periodo, anio=anio)
+
+            grupos = {}
+            sin_grupo = 0
+
+            for fila in cur.fetchall():
+                (
+                    gid, gn, jid, turno, mid,
+                    modalidad, seccion, jornada,
+                    mat, mn, did, dn, regla, h
+                ) = fila
+
+                if gid is None:
+                    sin_grupo += 1
+                    continue
+
+                r = grupos.setdefault(
+                    gid,
+                    {
+                        "nombre": gn,
+                        "perfiles": set(),
+                        "pendientes": 0,
+                        "componentes": {}
+                    }
+                )
+
+                r["perfiles"].add(
+                    (jid, turno, mid, modalidad, seccion)
+                )
+
+                if (
+                    turno != jornada
+                    or mat is None
+                    or did is None
+                    or regla is None
+                ):
+                    r["pendientes"] += 1
+
+                if (
+                    regla == "MODULO_DOBLE"
+                    and mat is not None
+                    and did is not None
+                ):
+                    comp = r["componentes"].setdefault(
+                        (mat, did),
+                        [mn, dn, 0]
+                    )
+
+                    comp[2] += int(h)
+
+            return grupos, sin_grupo
+
+        def leer_tipos(cur):
+            cur.execute("""
+                SELECT t.id, t.nombre, COUNT(e.id)
+                FROM tipos_espacio t
+                LEFT JOIN espacios_fisicos e
+                    ON e.tipo_id = t.id
+                    AND e.estado = 'ACTIVO'
+                WHERE t.clase = 'TALLER'
+                GROUP BY t.id, t.nombre
+                ORDER BY t.nombre
+            """)
+
+            return {
+                i: (n, int(c))
+                for i, n, c in cur.fetchall()
+            }
+
+        def leer_pares(cur):
+            cur.execute("""
+                SELECT grupo_id,
+                       materia_hogar_id,
+                       docente_hogar_id,
+                       tipo_hogar_id,
+                       materia_multiple_id,
+                       docente_multiple_id,
+                       tipo_multiple_id
+                FROM modulos_dobles_periodo
+                WHERE periodo_id = :periodo
+            """, periodo=periodo)
+
+            return {
+                r[0]: tuple(r[1:])
+                for r in cur.fetchall()
+            }
+
+        with self.repo.transaccion(escritura=False):
+            with conexion.cursor() as cur:
+                cur.execute("""
+                    SELECT COUNT(*)
+                    FROM user_tables
+                    WHERE table_name IN (
+                        'MODULOS_DOBLES_PERIODO',
+                        'REGLAS_MATERIA_PERIODO',
+                        'TIPOS_ESPACIO',
+                        'ESPACIOS_FISICOS'
+                    )
+                """)
+
+                if cur.fetchone()[0] != 4:
+                    print(
+                        "Módulos dobles pendientes "
+                        "de habilitar en Oracle."
+                    )
+                    return
+
+                cur.execute("""
+                    SELECT id
+                    FROM periodos_academicos
+                    WHERE anio = :anio
+                    AND estado = 'ACTIVO'
+                """, anio=anio)
+
+                p = cur.fetchone()
+
+                if p is None:
+                    print("No hay periodo activo.")
+                    return
+
+                periodo = p[0]
+
+                grupos, sin_grupo = leer_grupos(cur)
+                tipos = leer_tipos(cur)
+                pares = leer_pares(cur)
+
+                cur.execute("""
+                    SELECT jornada_id, COUNT(*)
+                    FROM vw_franjas_academicas
+                    WHERE anio = :anio
+                    GROUP BY jornada_id
+                """, anio=anio)
+
+                cupos = {
+                    j: int(n) * len(DIAS)
+                    for j, n in cur.fetchall()
+                }
+
+        def listo(g):
+            c = g["componentes"]
+
+            return (
+                len(g["perfiles"]) == 1
+                and g["pendientes"] == 0
+                and len(c) == 2
+                and len({d for _, d in c}) == 2
+                and all(v[2] == 12 for v in c.values())
+            )
+
+        def etiqueta(gid, g):
+            if len(g["perfiles"]) != 1:
+                return f"{g['nombre']} · ID {gid}"
+
+            j, t, mo, modalidad, s = next(
+                iter(g["perfiles"])
+            )
+
+            return (
+                f"{g['nombre']} · {modalidad} "
+                f"· {s} · {t} · ID {gid}"
+            )
+
+        def par_valido(gid, p):
+            if gid not in grupos:
+                return False
+
+            if not listo(grupos[gid]):
+                return False
+
+            mh, dh, th, mm, dm, tm = p
+
+            return (
+                {(mh, dh), (mm, dm)}
+                == set(grupos[gid]["componentes"])
+                and dh != dm
+                and th != tm
+                and th in tipos
+                and tm in tipos
+                and tipos[th][1] > 0
+                and tipos[tm][1] > 0
+            )
+
+        listos = {
+            etiqueta(i, g): i
+            for i, g in sorted(grupos.items())
+            if listo(g)
+        }
+
+        print(
+            f"Registros sin grupo vinculado: {sin_grupo}"
+        )
+
+        print(
+            "Cada componente requiere 12 horas "
+            "y un docente diferente."
+        )
+
+        filas = []
+
+        for gid, g in sorted(grupos.items()):
+            comp = g["componentes"]
+
+            if gid in pares and par_valido(gid, pares[gid]):
+                estado = "Configurado"
+            elif listo(g):
+                estado = "Por emparejar"
+            else:
+                estado = "Revisar enlaces y reglas"
+
+            filas.append((
+                etiqueta(gid, g),
+                len(comp),
+                sum(v[2] for v in comp.values()),
+                g["pendientes"],
+                estado
+            ))
+
+        self.tabla_visual(
+            (
+                "Sección",
+                "Componentes",
+                "Horas docentes",
+                "Pendientes",
+                "Estado"
+            ),
+            filas
+        )
+
+        def capacidad(par_dict):
+            demanda = defaultdict(int)
+
+            for gid, p in par_dict.items():
+                if par_valido(gid, p):
+                    j = next(
+                        iter(grupos[gid]["perfiles"])
+                    )[0]
+
+                    for t in (p[2], p[5]):
+                        demanda[(t, j)] += 12
+
+            return [
+                (
+                    tipos[t][0],
+                    j,
+                    h,
+                    tipos[t][1] * cupos.get(j, 0)
+                )
+                for (t, j), h in demanda.items()
+            ]
+
+        resumen = capacidad(pares)
+
+        if resumen:
+            print(
+                "Capacidad teórica de talleres. "
+                "Pendiente de validar con otros cursos."
+            )
+
+            self.tabla_visual(
+                (
+                    "Categoría",
+                    "Jornada ID",
+                    "Horas requeridas",
+                    "Cupo máximo",
+                    "Estado"
+                ),
+                [
+                    (
+                        n, j, h, c,
+                        "Insuficiente" if h > c
+                        else "Por validar"
+                    )
+                    for n, j, h, c in resumen
+                ]
+            )
+
+        disponibles = {
+            f"{n} · {c} espacios activos · ID {i}": i
+            for i, (n, c) in tipos.items()
+            if c > 0
+        }
+
+        if not listos or len(disponibles) < 2:
+            print(
+                "Se requieren dos docentes vinculados "
+                "y dos categorías distintas de taller "
+                "con espacios físicos activos."
+            )
+            return
+
+        form = ctk.CTkFrame(
+            self.area,
+            fg_color=self.colores["blanco"],
+            corner_radius=12
+        )
+
+        form.pack(fill="x", padx=25, pady=15)
+
+        def opcion(titulo, var, values):
+            ctk.CTkLabel(
+                form,
+                text=titulo,
+                text_color=self.colores["texto"]
+            ).pack(anchor="w", padx=20, pady=(10, 3))
+
+            w = ctk.CTkOptionMenu(
+                form,
+                variable=var,
+                values=values,
+                fg_color=self.colores["verde"]
+            )
+
+            w.pack(fill="x", padx=20)
+            return w
+
+        elegido = StringVar(value=next(iter(listos)))
+
+        ph, pm, th, tm = (
+            StringVar(value="Seleccione")
+            for _ in range(4)
+        )
+
+        s = opcion(
+            "Sección",
+            elegido,
+            list(listos)
+        )
+
+        oh = opcion(
+            "Docente y asignatura · Taller Hogar",
+            ph,
+            ["Seleccione"]
+        )
+
+        opcion(
+            "Categoría de Taller Hogar",
+            th,
+            ["Seleccione", *disponibles]
+        )
+
+        om = opcion(
+            "Docente y asignatura · Taller Múltiple",
+            pm,
+            ["Seleccione"]
+        )
+
+        opcion(
+            "Categoría de Taller Múltiple",
+            tm,
+            ["Seleccione", *disponibles]
+        )
+
+        componentes = {}
+        actual = {"opcion": None, "base": None}
+
+        def datos():
+            return ph.get(), pm.get(), th.get(), tm.get()
+
+        def cargar(_=None):
+            if (
+                actual["opcion"]
+                and datos() != actual["base"]
+            ):
+                aceptar = self.messagebox.askyesno(
+                    "Cambios sin guardar",
+                    "¿Descartar los cambios actuales?",
+                    parent=self.ventana
+                )
+
+                if not aceptar:
+                    elegido.set(actual["opcion"])
+                    return
+
+            gid = listos[elegido.get()]
+
+            componentes.clear()
+
+            componentes.update({
+                f"{v[0]} · {v[1]} · IDs {m}/{d}": (m, d)
+                for (m, d), v
+                in grupos[gid]["componentes"].items()
+            })
+
+            oh.configure(
+                values=["Seleccione", *componentes]
+            )
+
+            om.configure(
+                values=["Seleccione", *componentes]
+            )
+
+            p = pares.get(gid, (None,) * 6)
+
+            ph.set(next(
+                (k for k, v in componentes.items()
+                 if v == p[:2]),
+                "Seleccione"
+            ))
+
+            pm.set(next(
+                (k for k, v in componentes.items()
+                 if v == p[3:5]),
+                "Seleccione"
+            ))
+
+            th.set(next(
+                (k for k, v in disponibles.items()
+                 if v == p[2]),
+                "Seleccione"
+            ))
+
+            tm.set(next(
+                (k for k, v in disponibles.items()
+                 if v == p[5]),
+                "Seleccione"
+            ))
+
+            actual.update(
+                opcion=elegido.get(),
+                base=datos()
+            )
+
+        def error(texto):
+            self.messagebox.showwarning(
+                "Revisar emparejamiento",
+                texto,
+                parent=self.ventana
+            )
+
+        def guardar():
+            gid = listos[elegido.get()]
+
+            if (
+                ph.get() not in componentes
+                or pm.get() not in componentes
+                or th.get() not in disponibles
+                or tm.get() not in disponibles
+            ):
+                error(
+                    "Seleccione ambos docentes "
+                    "y ambas categorías de taller."
+                )
+                return
+
+            mh, dh = componentes[ph.get()]
+            mm, dm = componentes[pm.get()]
+
+            h = disponibles[th.get()]
+            m = disponibles[tm.get()]
+
+            nuevo = (mh, dh, h, mm, dm, m)
+
+            if not par_valido(gid, nuevo):
+                error(
+                    "Se requieren dos docentes distintos "
+                    "y dos categorías distintas de taller."
+                )
+                return
+
+            otros = {
+                i: p
+                for i, p in pares.items()
+                if i != gid
+            }
+
+            if any(
+                h == p[5] or m == p[2]
+                for p in otros.values()
+            ):
+                error(
+                    "Una categoría ya fue vinculada "
+                    "al rol opuesto en otra sección."
+                )
+                return
+
+            simulacion = dict(otros)
+            simulacion[gid] = nuevo
+
+            if any(
+                horas > cupo
+                for _, _, horas, cupo
+                in capacidad(simulacion)
+            ):
+                aceptar = self.messagebox.askyesno(
+                    "Capacidad insuficiente",
+                    "La carga supera el cupo teórico "
+                    "de algún taller. ¿Guardar el vínculo "
+                    "para revisión? Esto no autoriza "
+                    "generar un horario inviable.",
+                    parent=self.ventana
+                )
+
+                if not aceptar:
+                    return
+
+            params = dict(
+                periodo=periodo,
+                grupo=gid,
+                mh=mh,
+                dh=dh,
+                th=h,
+                mm=mm,
+                dm=dm,
+                tm=m
+            )
+
+            try:
+                with self.repo.transaccion(escritura=True):
+                    with conexion.cursor() as cur:
+                        cur.execute("""
+                            SELECT id
+                            FROM periodos_academicos
+                            WHERE id = :p
+                            AND estado = 'ACTIVO'
+                            FOR UPDATE
+                        """, p=periodo)
+
+                        if cur.fetchone() is None:
+                            raise RuntimeError("Periodo cerrado")
+
+                        actuales, _ = leer_grupos(cur)
+
+                        if (
+                            actuales.get(gid) != grupos[gid]
+                            or leer_tipos(cur) != tipos
+                            or leer_pares(cur) != pares
+                        ):
+                            raise RuntimeError(
+                                "El catálogo cambió"
+                            )
+
+                        if gid in pares:
+                            cur.execute("""
+                                UPDATE modulos_dobles_periodo
+                                SET materia_hogar_id = :mh,
+                                    docente_hogar_id = :dh,
+                                    tipo_hogar_id = :th,
+                                    materia_multiple_id = :mm,
+                                    docente_multiple_id = :dm,
+                                    tipo_multiple_id = :tm
+                                WHERE periodo_id = :periodo
+                                AND grupo_id = :grupo
+                            """, params)
+
+                        else:
+                            cur.execute("""
+                                INSERT INTO modulos_dobles_periodo (
+                                    periodo_id,
+                                    grupo_id,
+                                    materia_hogar_id,
+                                    docente_hogar_id,
+                                    tipo_hogar_id,
+                                    materia_multiple_id,
+                                    docente_multiple_id,
+                                    tipo_multiple_id
+                                )
+                                VALUES (
+                                    :periodo,
+                                    :grupo,
+                                    :mh, :dh, :th,
+                                    :mm, :dm, :tm
+                                )
+                            """, params)
+
+                        if cur.rowcount != 1:
+                            raise RuntimeError("No guardado")
+
+            except Exception:
+                error(
+                    "No se pudo guardar. Recargue "
+                    "la pantalla y verifique los catálogos."
+                )
+                return
+
+            self.messagebox.showinfo(
+                "Guardado",
+                "Emparejamiento registrado. Pendiente "
+                "de validar en el motor de horarios.",
+                parent=self.ventana
+            )
+
+            self.ejecutar_visual(
+                "Módulos básicos dobles",
+                self.modulos_dobles_visual
+            )
+
+        s.configure(command=cargar)
+
+        cargar()
+
+        ctk.CTkButton(
+            form,
+            text="Guardar emparejamiento",
+            command=guardar,
+            fg_color=self.colores["verde"],
+            height=42
+        ).pack(anchor="w", padx=20, pady=15)
 
 
     def espacios_fisicos_visual(self):
