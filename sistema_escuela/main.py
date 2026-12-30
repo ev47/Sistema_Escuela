@@ -3199,6 +3199,7 @@ class SistemaEscuelaConsola:
             "DOCENTES Y MATERIAS",
 
             [
+                ("Disponibilidad semanal docente", self.disponibilidad_docente_visual),
                 ("Contratación y exclusividad docente", self.configuracion_docente_visual),
                 (
                     "Consultar docentes y carga académica",
@@ -3222,6 +3223,680 @@ class SistemaEscuelaConsola:
                 )
             ]
         )
+
+
+    def disponibilidad_docente_visual(self):
+
+        from tkinter import StringVar, BooleanVar
+
+        if not hasattr(self, "area"):
+
+            print("Esta operación requiere la interfaz gráfica.")
+
+            return
+
+        ctk = self.ctk
+
+        anio = 2027
+
+        self.encabezado_visual(
+            "Disponibilidad docente",
+            f"Periodo académico {anio}"
+        )
+
+        conexion = self.conexion_academica()
+
+
+        def leer_franjas(cur):
+
+            cur.execute(
+                """
+                SELECT
+                    jornada_id,
+                    turno,
+                    numero_franja,
+                    inicio_min,
+                    fin_min
+                FROM vw_franjas_academicas
+                WHERE anio = :anio
+                ORDER BY inicio_min, turno, numero_franja
+                """,
+                anio=anio
+            )
+
+            return [
+                (int(j), t, int(n), int(i), int(f))
+                for j, t, n, i, f in cur.fetchall()
+            ]
+
+
+        # ========================================================
+        # CONSULTAR CATALOGOS REALES
+        # ========================================================
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM user_tables
+                    WHERE table_name IN (
+                        'CONFIG_DOCENTES_PERIODO',
+                        'DISPONIBILIDAD_DOCENTE_FRANJA'
+                    )
+                    """
+                )
+
+                if cur.fetchone()[0] != 2:
+
+                    print(
+                        "Disponibilidad pendiente de habilitar en Oracle. "
+                        "No se guardaron datos."
+                    )
+
+                    return
+
+                cur.execute(
+                    """
+                    SELECT id
+                    FROM periodos_academicos
+                    WHERE anio = :anio
+                    AND estado = 'ACTIVO'
+                    """,
+                    anio=anio
+                )
+
+                p = cur.fetchone()
+
+                if p is None:
+
+                    print("No hay periodo activo.")
+
+                    return
+
+                periodo = p[0]
+
+                franjas = leer_franjas(cur)
+
+                cur.execute(
+                    """
+                    SELECT d.id, d.nombre
+                    FROM config_docentes_periodo c
+                    JOIN docentes d
+                        ON d.id = c.docente_id
+                    WHERE c.periodo_id = :periodo
+                    AND EXISTS (
+                        SELECT 1
+                        FROM vw_carga_academica v
+                        WHERE v.anio = :anio
+                        AND v.docente_id = d.id
+                    )
+                    ORDER BY d.nombre, d.id
+                    """,
+                    periodo=periodo,
+                    anio=anio
+                )
+
+                docentes = {
+                    f"{n} · ID {i}": i
+                    for i, n in cur.fetchall()
+                }
+
+        if not docentes or not franjas:
+
+            print(
+                "Se requieren docentes vinculados con contratación "
+                "y franjas configuradas."
+            )
+
+            return
+
+
+        def leer_disponibilidad(cur, docente):
+
+            cur.execute(
+                """
+                SELECT
+                    jornada_id,
+                    dia,
+                    numero_franja,
+                    disponible,
+                    inicio_min,
+                    fin_min
+                FROM disponibilidad_docente_franja
+                WHERE periodo_id = :periodo
+                AND docente_id = :docente
+                """,
+                periodo=periodo,
+                docente=docente
+            )
+
+            return {
+                (int(j), int(d), int(n)): (v, int(i), int(f))
+                for j, d, n, v, i, f in cur.fetchall()
+            }
+
+
+        def hora(m):
+
+            return f"{m // 60:02d}:{m % 60:02d}"
+
+
+        # ========================================================
+        # INTERFAZ GRAFICA
+        # ========================================================
+
+        panel = ctk.CTkFrame(
+            self.area,
+            fg_color=self.colores["blanco"],
+            corner_radius=12
+        )
+
+        panel.pack(
+            fill="x",
+            padx=25,
+            pady=10
+        )
+
+        elegido = StringVar(
+            value=next(iter(docentes))
+        )
+
+        ctk.CTkLabel(
+            panel,
+            text="Docente",
+            font=("Arial", 15, "bold")
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=8
+        )
+
+        selector = ctk.CTkOptionMenu(
+            panel,
+            values=list(docentes),
+            variable=elegido,
+            fg_color=self.colores["verde"]
+        )
+
+        selector.pack(
+            fill="x",
+            padx=20,
+            pady=5
+        )
+
+        estado = ctk.CTkLabel(
+            panel,
+            text="",
+            wraplength=700,
+            justify="left"
+        )
+
+        estado.pack(
+            anchor="w",
+            padx=20,
+            pady=8
+        )
+
+        ctk.CTkLabel(
+            panel,
+            text="Marque únicamente las franjas en las que puede impartir clases."
+        ).pack(
+            anchor="w",
+            padx=20
+        )
+
+
+        # ========================================================
+        # CUADRICULA DINAMICA SEMANAL
+        # ========================================================
+
+        grilla = ctk.CTkFrame(
+            panel,
+            fg_color="transparent"
+        )
+
+        grilla.pack(
+            fill="x",
+            padx=15,
+            pady=10
+        )
+
+        ctk.CTkLabel(
+            grilla,
+            text="Jornada y franja",
+            font=("Arial", 13, "bold")
+        ).grid(
+            row=0,
+            column=0,
+            padx=8,
+            pady=8,
+            sticky="w"
+        )
+
+        dias = tuple(DIAS.items())
+
+        for columna, (_, dia) in enumerate(dias, start=1):
+
+            grilla.grid_columnconfigure(
+                columna,
+                weight=1
+            )
+
+            ctk.CTkLabel(
+                grilla,
+                text=dia,
+                font=("Arial", 13, "bold")
+            ).grid(
+                row=0,
+                column=columna,
+                padx=5,
+                pady=8
+            )
+
+        variables = {}
+
+        horarios = {}
+
+        turnos = {}
+
+        for fila, (
+            jornada,
+            turno,
+            numero,
+            inicio,
+            fin
+        ) in enumerate(franjas, start=1):
+
+            turnos[jornada] = turno
+
+            ctk.CTkLabel(
+                grilla,
+                text=(
+                    f"{turno.title()} · {numero} | "
+                    f"{hora(inicio)}–{hora(fin)}"
+                )
+            ).grid(
+                row=fila,
+                column=0,
+                padx=8,
+                pady=3,
+                sticky="w"
+            )
+
+            for columna, (dia, _) in enumerate(
+                dias,
+                start=1
+            ):
+
+                k = (jornada, dia, numero)
+
+                variables[k] = BooleanVar(
+                    value=False
+                )
+
+                horarios[k] = (inicio, fin)
+
+                ctk.CTkCheckBox(
+                    grilla,
+                    text="",
+                    variable=variables[k],
+                    onvalue=True,
+                    offvalue=False,
+                    width=24
+                ).grid(
+                    row=fila,
+                    column=columna,
+                    pady=3
+                )
+
+
+        # ========================================================
+        # CONTROL DE CAMBIOS
+        # ========================================================
+
+        actual = {
+            "opcion": None,
+            "original": {},
+            "base": {}
+        }
+
+
+        def valores():
+
+            return {
+                k: (
+                    "S" if v.get() else "N",
+                    *horarios[k]
+                )
+                for k, v in variables.items()
+            }
+
+
+        def cargar(_=None):
+
+            opcion = elegido.get()
+
+            if (
+                actual["opcion"]
+                and valores() != actual["base"]
+            ):
+
+                if not self.messagebox.askyesno(
+                    "Cambios sin guardar",
+                    "¿Descartar los cambios actuales?",
+                    parent=self.ventana
+                ):
+
+                    elegido.set(actual["opcion"])
+
+                    return
+
+            boton.configure(state="disabled")
+
+            try:
+
+                with self.repo.transaccion(escritura=False):
+
+                    with conexion.cursor() as cur:
+
+                        registros = leer_disponibilidad(
+                            cur,
+                            docentes[opcion]
+                        )
+
+            except Exception:
+
+                for v in variables.values():
+
+                    v.set(False)
+
+                actual.update(
+                    opcion=None,
+                    original={},
+                    base={}
+                )
+
+                estado.configure(
+                    text="No se pudo cargar la disponibilidad."
+                )
+
+                return
+
+            for k, v in variables.items():
+
+                v.set(
+                    registros.get(k) == ("S", *horarios[k])
+                )
+
+            actual.update(
+                opcion=opcion,
+                original=registros,
+                base=valores()
+            )
+
+            completa = registros == actual["base"]
+
+            estado.configure(
+                text=(
+                    "Disponibilidad registrada."
+                    if completa else
+                    "Sin configurar o franjas modificadas. "
+                    "Revise y confirme todas las casillas."
+                )
+            )
+
+            boton.configure(state="normal")
+
+
+        def marcar(turno=None):
+
+            if actual["opcion"] is None:
+
+                return
+
+            for k, v in variables.items():
+
+                if turno is None:
+
+                    v.set(False)
+
+                elif turnos[k[0]] == turno:
+
+                    v.set(True)
+
+
+        # ========================================================
+        # GUARDADO TRANSACCIONAL
+        # ========================================================
+
+        def guardar():
+
+            if elegido.get() != actual["opcion"]:
+
+                return
+
+            nuevos = valores()
+
+            docente = docentes[actual["opcion"]]
+
+            if not any(v[0] == "S" for v in nuevos.values()):
+
+                if not self.messagebox.askyesno(
+                    "Sin disponibilidad",
+                    "¿Guardar este docente sin ninguna franja disponible?",
+                    parent=self.ventana
+                ):
+
+                    return
+
+            try:
+
+                with self.repo.transaccion(escritura=True):
+
+                    with conexion.cursor() as cur:
+
+                        # VALIDAR PERIODO ACTIVO
+
+                        cur.execute(
+                            """
+                            SELECT id
+                            FROM periodos_academicos
+                            WHERE id = :periodo
+                            AND estado = 'ACTIVO'
+                            FOR UPDATE
+                            """,
+                            periodo=periodo
+                        )
+
+                        if cur.fetchone() is None:
+
+                            raise RuntimeError("Periodo cerrado")
+
+                        # VALIDAR DOCENTE VINCULADO
+
+                        cur.execute(
+                            """
+                            SELECT c.docente_id
+                            FROM config_docentes_periodo c
+                            WHERE c.periodo_id = :periodo
+                            AND c.docente_id = :docente
+                            AND EXISTS (
+                                SELECT 1
+                                FROM vw_carga_academica v
+                                WHERE v.anio = :anio
+                                AND v.docente_id = c.docente_id
+                            )
+                            FOR UPDATE
+                            """,
+                            periodo=periodo,
+                            docente=docente,
+                            anio=anio
+                        )
+
+                        if cur.fetchone() is None:
+
+                            raise RuntimeError("Docente no vinculado")
+
+                        # VERIFICAR CAMBIOS DE FRANJAS
+
+                        cur.execute(
+                            """
+                            SELECT id
+                            FROM config_jornadas_periodo
+                            WHERE periodo_id = :periodo
+                            FOR UPDATE
+                            """,
+                            periodo=periodo
+                        )
+
+                        cur.fetchall()
+
+                        if leer_franjas(cur) != franjas:
+
+                            raise RuntimeError("Franjas modificadas")
+
+                        if leer_disponibilidad(
+                            cur,
+                            docente
+                        ) != actual["original"]:
+
+                            raise RuntimeError("Disponibilidad modificada")
+
+                        # ACTUALIZAR DISPONIBILIDAD DEL DOCENTE
+
+                        cur.execute(
+                            """
+                            DELETE FROM disponibilidad_docente_franja
+                            WHERE periodo_id = :periodo
+                            AND docente_id = :docente
+                            """,
+                            periodo=periodo,
+                            docente=docente
+                        )
+
+                        cur.executemany(
+                            """
+                            INSERT INTO disponibilidad_docente_franja (
+                                periodo_id,
+                                docente_id,
+                                jornada_id,
+                                dia,
+                                numero_franja,
+                                disponible,
+                                inicio_min,
+                                fin_min
+                            )
+                            VALUES (
+                                :periodo,
+                                :docente,
+                                :jornada,
+                                :dia,
+                                :numero,
+                                :disponible,
+                                :inicio,
+                                :fin
+                            )
+                            """,
+                            [
+                                dict(
+                                    periodo=periodo,
+                                    docente=docente,
+                                    jornada=j,
+                                    dia=d,
+                                    numero=n,
+                                    disponible=v,
+                                    inicio=i,
+                                    fin=f
+                                )
+                                for (j, d, n), (v, i, f)
+                                in nuevos.items()
+                            ]
+                        )
+
+            except Exception:
+
+                self.messagebox.showerror(
+                    "No guardado",
+                    "No se pudo guardar. Revise si cambió la "
+                    "configuración, cierre esta pantalla y vuelva a abrirla.",
+                    parent=self.ventana
+                )
+
+                return
+
+            actual.update(
+                original=nuevos,
+                base=nuevos
+            )
+
+            estado.configure(
+                text="Disponibilidad guardada."
+            )
+
+            self.messagebox.showinfo(
+                "Guardado",
+                "Disponibilidad docente actualizada.",
+                parent=self.ventana
+            )
+
+
+        # ========================================================
+        # BOTONES OPERATIVOS
+        # ========================================================
+
+        acciones = ctk.CTkFrame(
+            panel,
+            fg_color="transparent"
+        )
+
+        acciones.pack(
+            fill="x",
+            padx=15,
+            pady=10
+        )
+
+        for t in dict.fromkeys(turnos.values()):
+
+            ctk.CTkButton(
+                acciones,
+                text=f"Marcar {t.title()}",
+                command=lambda t=t: marcar(t),
+                fg_color=self.colores["verde"]
+            ).pack(
+                side="left",
+                padx=4
+            )
+
+        ctk.CTkButton(
+            acciones,
+            text="Limpiar",
+            command=marcar
+        ).pack(
+            side="left",
+            padx=4
+        )
+
+        boton = ctk.CTkButton(
+            panel,
+            text="Guardar disponibilidad",
+            command=guardar,
+            fg_color=self.colores["verde"],
+            height=40,
+            state="disabled"
+        )
+
+        boton.pack(
+            anchor="w",
+            padx=20,
+            pady=15
+        )
+
+        selector.configure(command=cargar)
+
+        cargar()
 
 
     def configuracion_docente_visual(self):
