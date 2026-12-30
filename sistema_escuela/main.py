@@ -2752,6 +2752,8 @@ class SistemaEscuelaConsola:
             "HORARIOS GUARDADOS",
 
             [
+                ("Guardar propuesta en Oracle", self.guardar_propuesta_oracle),
+                ("Historial de propuestas guardadas", self.historial_propuestas_oracle),
                 ("Cuadrícula semanal de propuestas", self.cuadricula_horario_visual),
                 ("Depurar y optimizar horario", self.optimizar_horario_visual),
                 ("Generar horario automático", self.generar_horario_visual),
@@ -2778,6 +2780,1241 @@ class SistemaEscuelaConsola:
                     self.ver_carga
                 )
             ]
+        )
+
+
+    def json_canonico_motor(self, objeto):
+
+        import json
+        from decimal import Decimal
+
+        def convertir(x):
+
+            if (
+                isinstance(x, Decimal)
+                and x.is_finite()
+                and x == x.to_integral_value()
+            ):
+
+                return int(x)
+
+            raise TypeError(
+                f"Valor no serializable: {type(x).__name__}"
+            )
+
+        return json.dumps(
+            objeto,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=convertir
+        )
+
+
+    def instantanea_motor(self, entrada):
+
+        resultado = {
+            k: entrada[k]
+            for k in (
+                "anio",
+                "periodo_id",
+                "registros",
+                "demandas",
+                "alertas"
+            )
+        }
+
+        resultado["formato"] = 1
+
+        for k in (
+            "grupos",
+            "docentes",
+            "espacios",
+            "materias",
+            "horas_grupo",
+            "horas_docente"
+        ):
+
+            resultado[k] = sorted(
+                entrada.get(k, {}).items()
+            )
+
+        resultado["franjas"] = [
+            [j, n, *v]
+            for (j, n), v
+            in sorted(entrada["franjas"].items())
+        ]
+
+        resultado["disponibilidad"] = [
+            [*k, v]
+            for k, v
+            in sorted(entrada["disponibilidad"].items())
+        ]
+
+        return resultado
+
+
+    def restaurar_entrada_motor(self, datos):
+
+        if datos.get("formato") != 1:
+
+            raise ValueError(
+                "Formato histórico no compatible."
+            )
+
+        r = {
+            k: datos[k]
+            for k in (
+                "anio",
+                "periodo_id",
+                "registros",
+                "demandas",
+                "alertas"
+            )
+        }
+
+        r["errores"] = []
+
+        for k in (
+            "grupos",
+            "docentes",
+            "espacios",
+            "materias",
+            "horas_grupo",
+            "horas_docente"
+        ):
+
+            r[k] = {
+                int(i): v
+                for i, v in datos[k]
+            }
+
+        r["franjas"] = {
+            (j, n): (ini, fin, t)
+            for j, n, ini, fin, t
+            in datos["franjas"]
+        }
+
+        r["disponibilidad"] = {
+            (d, j, dia, n): v
+            for d, j, dia, n, v
+            in datos["disponibilidad"]
+        }
+
+        return r
+
+
+    def huella_entrada_motor(self, entrada):
+
+        import hashlib
+
+        base = self.instantanea_motor(entrada)
+
+        base.pop("materias", None)
+        base.pop("alertas", None)
+
+        base["demandas"] = sorted(
+            [
+                dict(
+                    d,
+                    bloques=[
+                        dict(
+                            b,
+                            espacios=[
+                                sorted(c)
+                                for c in b["espacios"]
+                            ]
+                        )
+                        for b in d["bloques"]
+                    ]
+                )
+                for d in entrada["demandas"]
+            ],
+            key=self.json_canonico_motor
+        )
+
+        return hashlib.sha256(
+            self.json_canonico_motor(base).encode("utf-8")
+        ).hexdigest()
+
+
+    def validar_propuesta_motor(self, entrada, filas):
+
+        from collections import defaultdict, Counter
+
+        errores = list(
+            entrada.get("errores", [])
+        )
+
+        esperados = {
+            (i, b): (d, bl)
+            for i, d in enumerate(entrada["demandas"])
+            for b, bl in enumerate(d["bloques"])
+        }
+
+        vistos = set()
+
+        ocup_g = defaultdict(set)
+        ocup_d = defaultdict(set)
+        recursos = defaultdict(list)
+
+        visitas = Counter()
+
+        horas_g = Counter()
+        horas_d = Counter()
+
+        F = entrada["franjas"]
+
+        # =========================================
+        # 1. VALIDACIÓN INDEPENDIENTE DE BLOQUES
+        # =========================================
+
+        for f in filas:
+
+            k = (
+                f["demanda_id"],
+                f["bloque_id"]
+            )
+
+            if k in vistos or k not in esperados:
+
+                errores.append(
+                    f"Bloque duplicado o inexistente: {k}"
+                )
+
+                continue
+
+            vistos.add(k)
+
+            demanda, bl = esperados[k]
+
+            g, j, dia, n, h = (
+                f[x]
+                for x in (
+                    "grupo_id",
+                    "jornada_id",
+                    "dia",
+                    "franja_inicio",
+                    "duracion"
+                )
+            )
+
+            docentes = tuple(f["docente_ids"])
+            materias = tuple(f["materia_ids"])
+            espacios = tuple(f["espacio_ids"])
+
+            if (
+                g != demanda["grupo_id"]
+                or j != demanda["jornada_id"]
+                or h != bl["duracion"]
+                or f["regla"] != demanda["regla"]
+                or docentes != tuple(demanda["docente_ids"])
+                or materias != tuple(demanda["materia_ids"])
+                or len(espacios) != len(bl["espacios"])
+                or len(set(espacios)) != len(espacios)
+                or len(set(docentes)) != len(docentes)
+                or len(materias) != len(docentes)
+                or len(docentes) != len(espacios)
+                or any(
+                    e not in c
+                    for e, c in zip(
+                        espacios,
+                        bl["espacios"]
+                    )
+                )
+            ):
+
+                errores.append(
+                    f"Bloque {k}: no coincide con la demanda."
+                )
+
+                continue
+
+            if (
+                dia not in DIAS
+                or not 1 <= n <= 8
+                or h <= 0
+                or n + h - 1 > 8
+            ):
+
+                errores.append(
+                    f"Bloque {k}: día o franja inválidos."
+                )
+
+                continue
+
+            slots = range(n, n + h)
+
+            if any(
+                (j, s) not in F
+                for s in slots
+            ):
+
+                errores.append(
+                    f"Bloque {k}: franjas inexistentes."
+                )
+
+                continue
+
+            ini = F[j, n][0]
+            fin = F[j, n + h - 1][1]
+
+            if (ini, fin) != (
+                f["inicio_min"],
+                f["fin_min"]
+            ):
+
+                errores.append(
+                    f"Bloque {k}: minutos inconsistentes."
+                )
+
+                continue
+
+            if not all(
+                entrada["disponibilidad"].get(
+                    (d, j, dia, s),
+                    False
+                )
+                for d in docentes
+                for s in slots
+            ):
+
+                errores.append(
+                    f"Bloque {k}: docente no disponible."
+                )
+
+            ocup_g[g, j, dia].update(slots)
+
+            horas_g[g] += h
+            visitas[k[0], dia] += 1
+
+            for d in docentes:
+
+                horas_d[d] += h
+                ocup_d[d, j, dia].update(slots)
+
+            intervalo = (
+                (dia - 1) * 1440 + ini,
+                (dia - 1) * 1440 + fin
+            )
+
+            for recurso in [
+                ("G", g),
+                *[("D", d) for d in docentes],
+                *[("E", e) for e in espacios]
+            ]:
+
+                recursos[recurso].append(intervalo)
+
+        # =========================================
+        # 2. DETECTAR CHOQUES Y CARGAS INCORRECTAS
+        # =========================================
+
+        if vistos != esperados.keys():
+
+            errores.append(
+                "La propuesta no contiene exactamente "
+                "todos los bloques requeridos."
+            )
+
+        for recurso, intervalos in recursos.items():
+
+            orden = sorted(intervalos)
+
+            if any(
+                a[1] > b[0]
+                for a, b in zip(
+                    orden,
+                    orden[1:]
+                )
+            ):
+
+                errores.append(
+                    f"Choque de recurso: {recurso}."
+                )
+
+        if (
+            dict(horas_g) != entrada["horas_grupo"]
+            or dict(horas_d) != entrada["horas_docente"]
+        ):
+
+            errores.append(
+                "Las horas no coinciden "
+                "con la carga académica."
+            )
+
+        # =========================================
+        # 3. RESTRICCIONES ESTUDIANTILES
+        # =========================================
+
+        for g, info in entrada["grupos"].items():
+
+            j = info["jornada_id"]
+
+            if horas_g[g] > 40:
+
+                errores.append(
+                    f"Grupo {g}: excede 40 horas."
+                )
+
+            for dia in DIAS:
+
+                s = ocup_g[g, j, dia]
+
+                if (
+                    not s
+                    or len(s) > 8
+                    or s != set(
+                        range(1, len(s) + 1)
+                    )
+                ):
+
+                    errores.append(
+                        f"Grupo {g}, día {dia}: "
+                        "inicio o continuidad inválidos."
+                    )
+
+        # =========================================
+        # 4. RESTRICCIONES CONTRACTUALES
+        # =========================================
+
+        for d, h in horas_d.items():
+
+            c = entrada["docentes"][d]
+
+            if (
+                h > c["horas_pagadas"]
+                and not c["permitir_sobrecarga"]
+            ):
+
+                errores.append(
+                    f"Docente {d}: "
+                    "sobrecarga no autorizada."
+                )
+
+        for (d, j, dia), s in ocup_d.items():
+
+            if entrada["docentes"][d]["tipo"] == "EXCLUSIVO":
+
+                t = F[j, 1][2]
+
+                requerido = (
+                    set(range(9 - len(s), 9))
+                    if t == "MATUTINA"
+                    else set(range(1, len(s) + 1))
+                )
+
+                if s != requerido:
+
+                    errores.append(
+                        f"Docente {d}, día {dia}: "
+                        "exclusividad incumplida."
+                    )
+
+        for (i, dia), cantidad in visitas.items():
+
+            if (
+                entrada["demandas"][i]["regla"] in (
+                    "REGULAR",
+                    "LABORATORIO"
+                )
+                and cantidad > 1
+            ):
+
+                errores.append(
+                    f"Demanda {i}: más de un bloque "
+                    f"en el día {dia}."
+                )
+
+        return errores
+
+
+    def verificar_tablas_horario(self, cur):
+
+        requeridas = {
+
+            "HORARIOS_GENERADOS": {
+                "ID",
+                "PERIODO_ID",
+                "VERSION",
+                "ESTADO",
+                "ESTADO_SOLVER",
+                "FECHA_CREACION",
+                "HUELLA_ENTRADA",
+                "HUELLA_PROPUESTA",
+                "INSTANTANEA_JSON",
+                "RESUMEN_JSON"
+            },
+
+            "HORARIO_BLOQUES": {
+                "ID",
+                "HORARIO_ID",
+                "DEMANDA_INDICE",
+                "BLOQUE_INDICE",
+                "GRUPO_ID",
+                "JORNADA_ID",
+                "DIA",
+                "FRANJA_INICIO",
+                "DURACION",
+                "INICIO_MIN",
+                "FIN_MIN",
+                "REGLA"
+            },
+
+            "HORARIO_RECURSOS": {
+                "BLOQUE_ID",
+                "ORDEN",
+                "MATERIA_ID",
+                "DOCENTE_ID",
+                "ESPACIO_ID"
+            }
+
+        }
+
+        cur.execute("""
+            SELECT table_name, column_name
+            FROM user_tab_columns
+            WHERE table_name IN (
+                'HORARIOS_GENERADOS',
+                'HORARIO_BLOQUES',
+                'HORARIO_RECURSOS'
+            )
+        """)
+
+        existentes = set(cur.fetchall())
+
+        faltan = [
+            f"{t}.{c}"
+            for t, cols in requeridas.items()
+            for c in sorted(cols)
+            if (t, c) not in existentes
+        ]
+
+        if faltan:
+
+            print(
+                "Almacenamiento pendiente "
+                "de habilitar en Oracle."
+            )
+
+            print(
+                "Columnas pendientes: "
+                + ", ".join(faltan)
+            )
+
+            return False
+
+        return True
+
+
+    def guardar_propuesta_oracle(self):
+
+        import hashlib
+        import oracledb
+
+        if getattr(self, "_motor_en_curso", False):
+
+            print(
+                "Espere a que finalice el motor."
+            )
+
+            return
+
+        propuesta = getattr(
+            self,
+            "_propuesta_motor",
+            None
+        )
+
+        if (
+            not propuesta
+            or propuesta[1]["estado"] not in (
+                "FEASIBLE",
+                "OPTIMAL"
+            )
+            or not propuesta[1]["filas"]
+        ):
+
+            print(
+                "Primero genere o cargue "
+                "una propuesta válida."
+            )
+
+            return
+
+        entrada, res = propuesta
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                if not self.verificar_tablas_horario(cur):
+
+                    return
+
+        if not confirmar(
+            "¿Guardar la propuesta como "
+            "versión de borrador en Oracle?"
+        ):
+
+            print("Operación cancelada.")
+
+            return
+
+        # =========================================
+        # 5. COMPROBAR QUE LA CARGA SIGUE VIGENTE
+        # =========================================
+
+        actual = self.preparar_entrada_motor(
+            entrada["anio"]
+        )
+
+        if actual["errores"]:
+
+            tabla(
+                ("Diagnóstico bloqueante",),
+                [(e,) for e in actual["errores"]]
+            )
+
+            return
+
+        huella = self.huella_entrada_motor(
+            entrada
+        )
+
+        if self.huella_entrada_motor(actual) != huella:
+
+            print(
+                "Los datos académicos cambiaron. "
+                "Genere una nueva propuesta antes de guardar."
+            )
+
+            return
+
+        filas = sorted(
+            res["filas"],
+            key=lambda f: (
+                f["demanda_id"],
+                f["bloque_id"]
+            )
+        )
+
+        errores = self.validar_propuesta_motor(
+            entrada,
+            filas
+        )
+
+        if errores:
+
+            tabla(
+                ("Error bloqueante",),
+                [(e,) for e in errores]
+            )
+
+            return
+
+        # =========================================
+        # 6. GUARDADO TRANSACCIONAL EN ORACLE
+        # =========================================
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+                    SELECT id
+                    FROM periodos_academicos
+                    WHERE id = :p
+                    AND estado = 'ACTIVO'
+                    FOR UPDATE
+                """, p=entrada["periodo_id"])
+
+                if cur.fetchone() is None:
+
+                    raise RuntimeError(
+                        "Periodo académico no activo."
+                    )
+
+                cur.execute(
+                    "SELECT id, nombre FROM materias"
+                )
+
+                nombres = dict(cur.fetchall())
+
+                usados = {
+                    m
+                    for f in filas
+                    for m in f["materia_ids"]
+                }
+
+                guardar = dict(entrada)
+
+                guardar["materias"] = {
+                    m: nombres[m]
+                    for m in usados
+                }
+
+                instantanea = self.instantanea_motor(
+                    guardar
+                )
+
+                datos_json = self.json_canonico_motor(
+                    instantanea
+                )
+
+                huella_propuesta = hashlib.sha256(
+                    self.json_canonico_motor({
+                        "entrada": instantanea,
+                        "filas": filas
+                    }).encode("utf-8")
+                ).hexdigest()
+
+                # Evitar guardados duplicados.
+
+                cur.execute("""
+                    SELECT id, version, estado
+                    FROM horarios_generados
+                    WHERE periodo_id = :p
+                    AND huella_propuesta = :h
+                """,
+                    p=entrada["periodo_id"],
+                    h=huella_propuesta
+                )
+
+                existente = cur.fetchone()
+
+                if existente:
+
+                    identificador, version, estado = existente
+
+                    if estado != "BORRADOR":
+
+                        raise RuntimeError(
+                            "La versión existente "
+                            "no es un borrador."
+                        )
+
+                else:
+
+                    # Generar la siguiente versión.
+
+                    cur.execute("""
+                        SELECT NVL(MAX(version), 0) + 1
+                        FROM horarios_generados
+                        WHERE periodo_id = :p
+                    """, p=entrada["periodo_id"])
+
+                    version = cur.fetchone()[0]
+
+                    resumen = {
+                        k: v
+                        for k, v in res.items()
+                        if k not in (
+                            "filas",
+                            "almacenado_id",
+                            "version"
+                        )
+                    }
+
+                    with conexion.cursor() as c:
+
+                        c.setinputsizes(
+                            instantanea=oracledb.DB_TYPE_CLOB,
+                            resumen=oracledb.DB_TYPE_CLOB
+                        )
+
+                        c.execute("""
+                            INSERT INTO horarios_generados (
+                                periodo_id,
+                                version,
+                                estado,
+                                estado_solver,
+                                huella_entrada,
+                                huella_propuesta,
+                                instantanea_json,
+                                resumen_json
+                            )
+                            VALUES (
+                                :p,
+                                :v,
+                                'BORRADOR',
+                                :e,
+                                :hu,
+                                :hp,
+                                :instantanea,
+                                :resumen
+                            )
+                        """,
+                            p=entrada["periodo_id"],
+                            v=version,
+                            e=res["estado"],
+                            hu=huella,
+                            hp=huella_propuesta,
+                            instantanea=datos_json,
+                            resumen=self.json_canonico_motor(
+                                resumen
+                            )
+                        )
+
+                    cur.execute("""
+                        SELECT id
+                        FROM horarios_generados
+                        WHERE periodo_id = :p
+                        AND version = :v
+                    """,
+                        p=entrada["periodo_id"],
+                        v=version
+                    )
+
+                    identificador = cur.fetchone()[0]
+
+                    # =================================
+                    # 7. REGISTRAR BLOQUES ACADÉMICOS
+                    # =================================
+
+                    bloques = [
+                        dict(
+                            horario=identificador,
+                            di=f["demanda_id"],
+                            bi=f["bloque_id"],
+                            g=f["grupo_id"],
+                            j=f["jornada_id"],
+                            dia=f["dia"],
+                            n=f["franja_inicio"],
+                            h=f["duracion"],
+                            ini=f["inicio_min"],
+                            fin=f["fin_min"],
+                            regla=f["regla"]
+                        )
+                        for f in filas
+                    ]
+
+                    cur.executemany("""
+                        INSERT INTO horario_bloques (
+                            horario_id,
+                            demanda_indice,
+                            bloque_indice,
+                            grupo_id,
+                            jornada_id,
+                            dia,
+                            franja_inicio,
+                            duracion,
+                            inicio_min,
+                            fin_min,
+                            regla
+                        )
+                        VALUES (
+                            :horario,
+                            :di,
+                            :bi,
+                            :g,
+                            :j,
+                            :dia,
+                            :n,
+                            :h,
+                            :ini,
+                            :fin,
+                            :regla
+                        )
+                    """, bloques)
+
+                    cur.execute("""
+                        SELECT id,
+                               demanda_indice,
+                               bloque_indice
+                        FROM horario_bloques
+                        WHERE horario_id = :h
+                    """, h=identificador)
+
+                    ids = {
+                        (di, bi): i
+                        for i, di, bi in cur.fetchall()
+                    }
+
+                    if len(ids) != len(filas):
+
+                        raise RuntimeError(
+                            "Cantidad de bloques "
+                            "insertados incorrecta."
+                        )
+
+                    # =================================
+                    # 8. REGISTRAR RECURSOS SIMULTÁNEOS
+                    # =================================
+
+                    recursos = []
+
+                    for f in filas:
+
+                        for orden, (m, d, e) in enumerate(
+                            zip(
+                                f["materia_ids"],
+                                f["docente_ids"],
+                                f["espacio_ids"]
+                            ),
+                            1
+                        ):
+
+                            recursos.append(
+                                dict(
+                                    b=ids[
+                                        f["demanda_id"],
+                                        f["bloque_id"]
+                                    ],
+                                    o=orden,
+                                    m=m,
+                                    d=d,
+                                    e=e
+                                )
+                            )
+
+                    cur.executemany("""
+                        INSERT INTO horario_recursos (
+                            bloque_id,
+                            orden,
+                            materia_id,
+                            docente_id,
+                            espacio_id
+                        )
+                        VALUES (
+                            :b,
+                            :o,
+                            :m,
+                            :d,
+                            :e
+                        )
+                    """, recursos)
+
+        res.update(
+            almacenado_id=identificador,
+            version=version
+        )
+
+        self._propuesta_motor = (
+            guardar,
+            res
+        )
+
+        print(
+            f"Borrador versión {version} "
+            f"· ID {identificador}."
+        )
+
+        print(
+            "Ya existía la misma propuesta."
+            if existente
+            else "Guardado confirmado en Oracle."
+        )
+
+
+    def historial_propuestas_oracle(self):
+
+        import json
+        import hashlib
+
+        if getattr(self, "_motor_en_curso", False):
+
+            print(
+                "Espere a que finalice el motor."
+            )
+
+            return
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                if not self.verificar_tablas_horario(cur):
+
+                    return
+
+                cur.execute("""
+                    SELECT h.id,
+                           p.anio,
+                           h.version,
+                           h.fecha_creacion,
+                           h.estado_solver,
+                           (
+                               SELECT COUNT(*)
+                               FROM horario_bloques b
+                               WHERE b.horario_id = h.id
+                           )
+                    FROM horarios_generados h
+                    JOIN periodos_academicos p
+                        ON p.id = h.periodo_id
+                    WHERE h.estado = 'BORRADOR'
+                    ORDER BY p.anio DESC,
+                             h.version DESC
+                """)
+
+                registros = cur.fetchall()
+
+        if not registros:
+
+            print("No hay borradores guardados.")
+
+            return
+
+        tabla(
+            (
+                "ID",
+                "Año",
+                "Versión",
+                "Fecha",
+                "Solver",
+                "Bloques"
+            ),
+            registros
+        )
+
+        elegido = input(
+            "ID del borrador que desea cargar "
+            "(Enter = cancelar): "
+        ).strip()
+
+        if not elegido:
+
+            return
+
+        if (
+            not elegido.isdigit()
+            or int(elegido) not in {
+                r[0] for r in registros
+            }
+        ):
+
+            print("ID no válido.")
+
+            return
+
+        anterior = getattr(
+            self,
+            "_propuesta_motor",
+            None
+        )
+
+        if (
+            anterior
+            and anterior[1].get("filas")
+            and not anterior[1].get("almacenado_id")
+        ):
+
+            if not confirmar(
+                "Existe una propuesta en memoria "
+                "sin guardar. ¿Reemplazarla?"
+            ):
+
+                return
+
+        identificador = int(elegido)
+
+        # =========================================
+        # 9. RECUPERAR VERSIÓN HISTÓRICA
+        # =========================================
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+                    SELECT periodo_id,
+                           version,
+                           estado_solver,
+                           huella_entrada,
+                           huella_propuesta,
+                           instantanea_json,
+                           resumen_json
+                    FROM horarios_generados
+                    WHERE id = :i
+                    AND estado = 'BORRADOR'
+                """, i=identificador)
+
+                cab = cur.fetchone()
+
+                if cab is None:
+
+                    print("Borrador ya no disponible.")
+
+                    return
+
+                (
+                    periodo,
+                    version,
+                    estado,
+                    hu,
+                    hp,
+                    instantanea,
+                    resumen
+                ) = cab
+
+                def leer_clob(x):
+
+                    return json.loads(
+                        x.read()
+                        if hasattr(x, "read")
+                        else x
+                    )
+
+                snap = leer_clob(instantanea)
+
+                res = leer_clob(resumen)
+
+                cur.execute("""
+                    SELECT b.demanda_indice,
+                           b.bloque_indice,
+                           b.grupo_id,
+                           b.jornada_id,
+                           b.dia,
+                           b.franja_inicio,
+                           b.duracion,
+                           b.inicio_min,
+                           b.fin_min,
+                           b.regla,
+                           r.orden,
+                           r.materia_id,
+                           r.docente_id,
+                           r.espacio_id
+                    FROM horario_bloques b
+                    LEFT JOIN horario_recursos r
+                        ON r.bloque_id = b.id
+                    WHERE b.horario_id = :h
+                    ORDER BY b.demanda_indice,
+                             b.bloque_indice,
+                             r.orden
+                """, h=identificador)
+
+                agrupados = {}
+
+                for fila in cur.fetchall():
+
+                    (
+                        di,
+                        bi,
+                        g,
+                        j,
+                        dia,
+                        n,
+                        h,
+                        ini,
+                        fin,
+                        regla,
+                        o,
+                        m,
+                        d,
+                        e
+                    ) = fila
+
+                    f = agrupados.setdefault(
+                        (di, bi),
+                        dict(
+                            demanda_id=di,
+                            bloque_id=bi,
+                            grupo_id=g,
+                            jornada_id=j,
+                            dia=dia,
+                            franja_inicio=n,
+                            duracion=h,
+                            inicio_min=ini,
+                            fin_min=fin,
+                            regla=regla,
+                            materia_ids=[],
+                            docente_ids=[],
+                            espacio_ids=[]
+                        )
+                    )
+
+                    if (
+                        o != len(f["materia_ids"]) + 1
+                        or None in (m, d, e)
+                    ):
+
+                        raise RuntimeError(
+                            "Orden o recursos históricos incorrectos."
+                        )
+
+                    f["materia_ids"].append(m)
+                    f["docente_ids"].append(d)
+                    f["espacio_ids"].append(e)
+
+        filas = [
+            agrupados[k]
+            for k in sorted(agrupados)
+        ]
+
+        entrada = self.restaurar_entrada_motor(snap)
+
+        # =========================================
+        # 10. COMPROBAR INTEGRIDAD HISTÓRICA
+        # =========================================
+
+        comprobacion = hashlib.sha256(
+            self.json_canonico_motor(
+                {
+                    "entrada": snap,
+                    "filas": filas
+                }
+            ).encode("utf-8")
+        ).hexdigest()
+
+        if (
+            entrada["periodo_id"] != periodo
+            or self.huella_entrada_motor(entrada) != hu
+            or comprobacion != hp
+            or estado not in ("FEASIBLE", "OPTIMAL")
+        ):
+
+            print(
+                "La integridad del borrador "
+                "no pudo verificarse."
+            )
+
+            return
+
+        errores = self.validar_propuesta_motor(
+            entrada,
+            filas
+        )
+
+        if errores:
+
+            tabla(
+                ("Error histórico",),
+                [(e,) for e in errores]
+            )
+
+            return
+
+        res.update(
+            estado=estado,
+            filas=filas,
+            errores=[],
+            almacenado_id=identificador,
+            version=version
+        )
+
+        self._propuesta_motor = (
+            entrada,
+            res
+        )
+
+        print(
+            f"Borrador versión {version} "
+            f"· ID {identificador} cargado."
+        )
+
+        print(
+            "Datos históricos: no equivalen "
+            "necesariamente a la configuración actual."
+        )
+
+        print(
+            "Puede consultar la cuadrícula semanal "
+            "desde el menú de horarios."
         )
 
 
@@ -5202,7 +6439,7 @@ class SistemaEscuelaConsola:
 
             self.encabezado_visual(
                 "Propuesta de horario",
-                "Solo en memoria · no publicada"
+                "Consulta de borrador · no publicado"
             )
 
         propuesta = getattr(
@@ -5243,6 +6480,12 @@ class SistemaEscuelaConsola:
             f"Tiempo del solver: "
             f"{res['segundos']:.1f} s"
         )
+
+        if res.get("almacenado_id") is not None:
+            resumen += (
+                f" | Versión {res['version']} "
+                f"· ID {res['almacenado_id']}"
+            )
 
         if res["estado"] == "UNKNOWN":
 
