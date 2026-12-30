@@ -5392,6 +5392,7 @@ class SistemaEscuelaConsola:
             "GRUPOS, JORNADAS Y BLOQUES",
 
             [
+                ("Aulas y talleres", self.espacios_fisicos_visual),
                 (
                     "Consultar secciones importadas",
                     self.listar_grupos
@@ -5413,6 +5414,484 @@ class SistemaEscuelaConsola:
                     self.crear_bloque
                 )
             ]
+        )
+
+
+    def espacios_fisicos_visual(self):
+
+        from tkinter import StringVar
+
+        if not hasattr(self, "area"):
+            print("Esta opción requiere la interfaz gráfica.")
+            return
+
+        ctk = self.ctk
+
+        self.encabezado_visual(
+            "Aulas y talleres",
+            "Catálogo institucional de espacios físicos"
+        )
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+                    SELECT COUNT(*)
+                    FROM user_tables
+                    WHERE table_name IN (
+                        'TIPOS_ESPACIO',
+                        'ESPACIOS_FISICOS'
+                    )
+                """)
+
+                if cur.fetchone()[0] != 2:
+                    print(
+                        "Catálogo de infraestructura pendiente "
+                        "de habilitar en Oracle."
+                    )
+                    return
+
+                cur.execute("""
+                    SELECT id, nombre, clase
+                    FROM tipos_espacio
+                    ORDER BY nombre, id
+                """)
+
+                tipos = cur.fetchall()
+
+                cur.execute("""
+                    SELECT id, codigo, nombre, tipo_id,
+                           capacidad_estudiantes, estado
+                    FROM espacios_fisicos
+                    ORDER BY codigo
+                """)
+
+                espacios = cur.fetchall()
+
+        cat = {
+            i: (n, c)
+            for i, n, c in tipos
+        }
+
+        self.tabla_visual(
+            (
+                "Código", "Espacio", "Tipo",
+                "Clase", "Capacidad", "Estado"
+            ),
+            [
+                (
+                    cod, n, *cat[t],
+                    cap if cap is not None else "No registrada",
+                    e
+                )
+                for _, cod, n, t, cap, e in espacios
+            ]
+        )
+
+        def error(texto):
+            self.messagebox.showwarning(
+                "Revisar información",
+                texto,
+                parent=self.ventana
+            )
+
+        def recargar():
+            self.ejecutar_visual(
+                "Aulas y talleres",
+                self.espacios_fisicos_visual
+            )
+
+        def marco(titulo):
+            f = ctk.CTkFrame(
+                self.area,
+                fg_color=self.colores["blanco"],
+                corner_radius=12
+            )
+            f.pack(fill="x", padx=25, pady=10)
+
+            ctk.CTkLabel(
+                f,
+                text=titulo,
+                font=("Arial", 18, "bold"),
+                text_color=self.colores["texto"]
+            ).pack(anchor="w", padx=20, pady=12)
+
+            return f
+
+        def rotulo(f, texto):
+            ctk.CTkLabel(
+                f,
+                text=texto,
+                text_color=self.colores["texto"]
+            ).pack(anchor="w", padx=20, pady=(9, 3))
+
+        def entrada(f, texto):
+            rotulo(f, texto)
+            w = ctk.CTkEntry(f)
+            w.pack(fill="x", padx=20, pady=3)
+            return w
+
+        def opcion(f, texto, var, valores, **kw):
+            rotulo(f, texto)
+            w = ctk.CTkOptionMenu(
+                f,
+                variable=var,
+                values=valores,
+                fg_color=self.colores["verde"],
+                **kw
+            )
+            w.pack(fill="x", padx=20)
+            return w
+
+        def boton(f, texto, accion):
+            ctk.CTkButton(
+                f,
+                text=texto,
+                command=accion,
+                fg_color=self.colores["verde"],
+                height=40
+            ).pack(anchor="w", padx=20, pady=15)
+
+
+        # REGISTRO DE CATEGORIAS
+
+        tipos_form = marco("Registrar tipo de espacio")
+
+        tipo_nombre = entrada(
+            tipos_form,
+            "Nombre de la categoría"
+        )
+
+        categoria = StringVar(value="Seleccione una clase")
+
+        clases = [
+            "AULA",
+            "TALLER",
+            "LABORATORIO",
+            "OTRO"
+        ]
+
+        opcion(
+            tipos_form,
+            "Clase de infraestructura",
+            categoria,
+            ["Seleccione una clase", *clases]
+        )
+
+        def crear_tipo():
+
+            n = " ".join(tipo_nombre.get().split())
+
+            clase = categoria.get()
+
+            if not 1 <= len(n) <= 120 or clase not in clases:
+                error("Ingrese un nombre y seleccione una clase válida.")
+                return
+
+            if any(
+                n.casefold() == x[1].casefold()
+                for x in tipos
+            ):
+                error("Ya existe una categoría con ese nombre.")
+                return
+
+            try:
+                with self.repo.transaccion(escritura=True):
+                    with conexion.cursor() as cur:
+
+                        cur.execute(
+                            """
+                            INSERT INTO tipos_espacio (
+                                nombre, clase
+                            )
+                            VALUES (:nombre, :clase)
+                            """,
+                            nombre=n,
+                            clase=clase
+                        )
+
+            except Exception:
+                error("No se pudo registrar la categoría. Revise si ya existe.")
+                return
+
+            recargar()
+
+        boton(
+            tipos_form,
+            "Registrar tipo",
+            crear_tipo
+        )
+
+        if not tipos:
+            print("Registre primero una categoría de espacio.")
+            return
+
+
+        # REGISTRO Y EDICION DE ESPACIOS FISICOS
+
+        form = marco("Registrar o editar espacio físico")
+
+        opciones = {"Nuevo espacio": None}
+
+        opciones.update({
+            f"{r[1]} · {r[2]} · ID {r[0]}": r
+            for r in espacios
+        })
+
+        seleccionado = StringVar(value="Nuevo espacio")
+
+        selector = opcion(
+            form,
+            "Espacio",
+            seleccionado,
+            list(opciones)
+        )
+
+        codigo = entrada(form, "Código único del espacio")
+
+        nombre_espacio = entrada(form, "Nombre del espacio")
+
+        tipos_op = {"Seleccione un tipo": None}
+
+        tipos_op.update({
+            f"{n} · {c} · ID {i}": i
+            for i, n, c in tipos
+        })
+
+        tipo = StringVar(value="Seleccione un tipo")
+
+        opcion(
+            form,
+            "Tipo de espacio",
+            tipo,
+            list(tipos_op)
+        )
+
+        capacidad = entrada(
+            form,
+            "Capacidad de estudiantes (opcional)"
+        )
+
+        estado = StringVar(value="ACTIVO")
+
+        opcion(
+            form,
+            "Estado operativo",
+            estado,
+            ["ACTIVO", "INACTIVO"]
+        )
+
+        actual = {
+            "opcion": None,
+            "base": None
+        }
+
+        def datos():
+            return (
+                codigo.get(),
+                nombre_espacio.get(),
+                tipo.get(),
+                capacidad.get(),
+                estado.get()
+            )
+
+        def cargar(_=None):
+
+            if (
+                actual["opcion"] is not None
+                and datos() != actual["base"]
+            ):
+
+                if not self.messagebox.askyesno(
+                    "Cambios sin guardar",
+                    "¿Descartar los cambios actuales?",
+                    parent=self.ventana
+                ):
+                    seleccionado.set(actual["opcion"])
+                    return
+
+            r = opciones[seleccionado.get()]
+
+            for campo in (
+                codigo,
+                nombre_espacio,
+                capacidad
+            ):
+                campo.delete(0, "end")
+
+            if r is None:
+
+                tipo.set("Seleccione un tipo")
+                estado.set("ACTIVO")
+
+            else:
+
+                _, cod, n, t, cap, e = r
+
+                codigo.insert(0, cod)
+                nombre_espacio.insert(0, n)
+
+                tipo.set(
+                    next(
+                        k for k, v in tipos_op.items()
+                        if v == t
+                    )
+                )
+
+                if cap is not None:
+                    capacidad.insert(0, str(int(cap)))
+
+                estado.set(e)
+
+            actual.update(
+                opcion=seleccionado.get(),
+                base=datos()
+            )
+
+
+        # VALIDACION Y GUARDADO
+
+        def guardar():
+
+            cod = codigo.get().strip().upper()
+
+            n = " ".join(nombre_espacio.get().split())
+
+            t = tipos_op[tipo.get()]
+
+            e = estado.get()
+
+            raw = capacidad.get().strip()
+
+            if (
+                not 1 <= len(cod) <= 40
+                or not 1 <= len(n) <= 150
+                or t is None
+                or e not in ("ACTIVO", "INACTIVO")
+            ):
+                error("Ingrese código, nombre, tipo y estado válidos.")
+                return
+
+            if raw and (
+                not raw.isascii()
+                or not raw.isdecimal()
+                or len(raw) > 5
+                or int(raw) < 1
+            ):
+                error("Capacidad: entero positivo de hasta 5 cifras o vacío.")
+                return
+
+            cap = int(raw) if raw else None
+
+            r = opciones[seleccionado.get()]
+
+            if any(
+                x[1].upper() == cod
+                and (r is None or x[0] != r[0])
+                for x in espacios
+            ):
+                error("Ese código ya identifica otro espacio físico.")
+                return
+
+            if e == "INACTIVO":
+
+                if not self.messagebox.askyesno(
+                    "Confirmar estado",
+                    "¿Deshabilitar este espacio sin eliminar su historial?",
+                    parent=self.ventana
+                ):
+                    return
+
+            try:
+
+                with self.repo.transaccion(escritura=True):
+
+                    with conexion.cursor() as cur:
+
+                        if r is None:
+
+                            cur.execute(
+                                """
+                                INSERT INTO espacios_fisicos (
+                                    codigo, nombre, tipo_id,
+                                    capacidad_estudiantes, estado
+                                )
+                                VALUES (
+                                    :cod, :nombre, :tipo,
+                                    :cap, :estado
+                                )
+                                """,
+                                cod=cod,
+                                nombre=n,
+                                tipo=t,
+                                cap=cap,
+                                estado=e
+                            )
+
+                        else:
+
+                            cur.execute(
+                                """
+                                SELECT codigo, nombre, tipo_id,
+                                       capacidad_estudiantes, estado
+                                FROM espacios_fisicos
+                                WHERE id = :id
+                                FOR UPDATE
+                                """,
+                                id=r[0]
+                            )
+
+                            if cur.fetchone() != tuple(r[1:]):
+                                raise RuntimeError("Espacio modificado")
+
+                            cur.execute(
+                                """
+                                UPDATE espacios_fisicos
+                                SET codigo = :cod,
+                                    nombre = :nombre,
+                                    tipo_id = :tipo,
+                                    capacidad_estudiantes = :cap,
+                                    estado = :estado
+                                WHERE id = :id
+                                """,
+                                cod=cod,
+                                nombre=n,
+                                tipo=t,
+                                cap=cap,
+                                estado=e,
+                                id=r[0]
+                            )
+
+                        if cur.rowcount != 1:
+                            raise RuntimeError("No guardado")
+
+            except Exception:
+
+                error(
+                    "No se pudo guardar. Revise el código "
+                    "y recargue el catálogo."
+                )
+
+                return
+
+            self.messagebox.showinfo(
+                "Guardado",
+                "Espacio físico guardado.",
+                parent=self.ventana
+            )
+
+            recargar()
+
+        selector.configure(command=cargar)
+
+        cargar()
+
+        boton(
+            form,
+            "Guardar espacio",
+            guardar
         )
 
 
