@@ -3200,11 +3200,11 @@ class SistemaEscuelaConsola:
 
             [
                 (
-                    "Consultar docentes y especialidades",
+                    "Consultar docentes y carga académica",
                     self.listar_docentes
                 ),
                 (
-                    "Consultar materias",
+                    "Consultar asignaturas importadas",
                     self.listar_materias
                 ),
                 (
@@ -3225,29 +3225,118 @@ class SistemaEscuelaConsola:
 
     def listar_docentes(self):
 
-        h = leer_horario(self.repo)
+        resumen = {}
+
+        for dato in self.leer_carga_academica_bd():
+
+            nombre = " ".join(dato["docente"].split())
+
+            clave = nombre.casefold()
+
+            r = resumen.setdefault(clave, {
+                "nombre": nombre,
+                "matutina": 0,
+                "vespertina": 0,
+                "total": 0,
+                "materias": set(),
+                "secciones": set()
+            })
+
+            horas = dato["horas"]
+
+            jornada = dato["jornada"].strip().casefold()
+
+            if jornada in ("matutina", "vespertina"):
+
+                r[jornada] += horas
+
+            r["total"] += horas
+
+            r["materias"].add(
+                " ".join(dato["materia"].split()).casefold()
+            )
+
+            r["secciones"].add(tuple(
+                str(dato[k]).strip().casefold()
+                for k in (
+                    "grado",
+                    "modalidad",
+                    "seccion",
+                    "jornada"
+                )
+            ))
+
+        print(
+            "Referencias docentes importadas; "
+            "carga requerida, no contratada."
+        )
 
         tabla(
             (
-                "ID",
-                "Docente y especialidades"
+                "Docente / referencia",
+                "Matutina",
+                "Vespertina",
+                "Total semanal",
+                "Asignaturas",
+                "Secciones por jornada"
             ),
-            sorted(
-                opciones_docentes(h).items()
-            )
+            [
+                (
+                    r["nombre"],
+                    r["matutina"],
+                    r["vespertina"],
+                    r["total"],
+                    len(r["materias"]),
+                    len(r["secciones"])
+                )
+                for _, r in sorted(resumen.items())
+            ]
         )
 
 
     def listar_materias(self):
 
+        resumen = {}
+
+        for dato in self.leer_carga_academica_bd():
+
+            nombre = " ".join(dato["materia"].split())
+
+            r = resumen.setdefault(nombre.casefold(), {
+                "nombre": nombre,
+                "registros": 0,
+                "horas": 0,
+                "docentes": set()
+            })
+
+            r["registros"] += 1
+
+            r["horas"] += dato["horas"]
+
+            r["docentes"].add(
+                " ".join(dato["docente"].split()).casefold()
+            )
+
+        print(
+            "Asignaturas de la carga académica vigente."
+        )
+
         tabla(
             (
-                "ID",
-                "Materia"
+                "Asignatura",
+                "Registros",
+                "Horas docentes",
+                "Referencias docentes"
             ),
-            sorted(
-                leer_horario(self.repo).materias.items()
-            )
+            [
+                (
+                    r["nombre"],
+                    r["registros"],
+                    r["horas"],
+                    len(r["docentes"])
+                )
+                for _, r in sorted(resumen.items())
+            ]
         )
 
 
