@@ -2752,6 +2752,8 @@ class SistemaEscuelaConsola:
             "HORARIOS GUARDADOS",
 
             [
+                ("Generar horario automático", self.generar_horario_visual),
+                ("Consultar propuesta generada", self.ver_propuesta_motor),
                 ("Diagnóstico del motor", self.diagnostico_motor_visual),
                 (
                     "Ver horario semanal",
@@ -2775,6 +2777,970 @@ class SistemaEscuelaConsola:
                 )
             ]
         )
+
+
+    def resolver_horario_motor(
+        self,
+        r,
+        segundos=120,
+        alertar_transicion=True
+    ):
+
+        from collections import defaultdict, Counter
+        import os
+        from ortools.sat.python import cp_model
+
+        salida = dict(
+            estado="DATOS_INVALIDOS",
+            filas=[],
+            errores=list(r["errores"]),
+            alertas=list(r["alertas"]),
+            segundos=0
+        )
+
+        if salida["errores"]:
+            return salida
+
+        if not r["demandas"]:
+            salida["errores"].append(
+                "No existen demandas académicas."
+            )
+            return salida
+
+        if not 10 <= segundos <= 900:
+            raise ValueError(
+                "Seleccione entre 10 y 900 segundos."
+            )
+
+        F, D, G, A, E = (
+            r[k]
+            for k in (
+                "franjas",
+                "docentes",
+                "grupos",
+                "disponibilidad",
+                "espacios"
+            )
+        )
+
+        dias = sorted(DIAS)
+
+        modelo = cp_model.CpModel()
+
+        horizonte = max(dias) * 1440
+
+        recursos = defaultdict(list)
+        cobertura_g = defaultdict(list)
+        cobertura_d = defaultdict(list)
+
+        pares_doc = set()
+        sesiones = []
+
+        # =========================================
+        # 1. VARIABLES DEL MODELO MATEMÁTICO
+        # =========================================
+
+        for i, demanda in enumerate(r["demandas"]):
+
+            g = demanda["grupo_id"]
+            j = demanda["jornada_id"]
+            docentes = demanda["docente_ids"]
+
+            if F[j, 1][2] not in (
+                "MATUTINA",
+                "VESPERTINA"
+            ):
+                salida["errores"].append(
+                    f"Jornada {j}: turno inválido."
+                )
+                return salida
+
+            por_dia = defaultdict(list)
+            anteriores = {}
+
+            for b, bloque in enumerate(
+                demanda["bloques"]
+            ):
+
+                h = bloque["duracion"]
+                tag = f"{i}_{b}"
+
+                opciones = []
+
+                # =================================
+                # 2. DISPONIBILIDAD DOCENTE
+                # =================================
+
+                for dia in dias:
+
+                    for n in range(1, 10 - h):
+
+                        slots = range(n, n + h)
+
+                        if not all(
+                            (j, k) in F
+                            for k in slots
+                        ):
+                            continue
+
+                        if not all(
+                            A.get(
+                                (d, j, dia, k),
+                                False
+                            )
+                            for d in docentes
+                            for k in slots
+                        ):
+                            continue
+
+                        ini = (
+                            (dia - 1) * 1440
+                            + F[j, n][0]
+                        )
+
+                        fin = (
+                            (dia - 1) * 1440
+                            + F[j, n + h - 1][1]
+                        )
+
+                        x = modelo.NewBoolVar(
+                            f"x_{tag}_{dia}_{n}"
+                        )
+
+                        opciones.append(
+                            (x, dia, n, ini, fin)
+                        )
+
+                        por_dia[dia].append(x)
+
+                        for k in slots:
+
+                            cobertura_g[
+                                g, j, dia, k
+                            ].append(x)
+
+                            for d in docentes:
+
+                                cobertura_d[
+                                    d, j, dia, k
+                                ].append(x)
+
+                                pares_doc.add((d, j))
+
+                if not opciones:
+
+                    salida["errores"].append(
+                        f"Grupo {g}, materia(s) "
+                        f"{demanda['materia_ids']}: "
+                        "no hay disponibilidad conjunta "
+                        f"para un bloque de {h} horas."
+                    )
+
+                    salida["estado"] = "SIN_CANDIDATOS"
+
+                    return salida
+
+                modelo.AddExactlyOne([
+                    x for x, *_ in opciones
+                ])
+
+                inicio = modelo.NewIntVar(
+                    0,
+                    horizonte,
+                    f"ini_{tag}"
+                )
+
+                fin = modelo.NewIntVar(
+                    0,
+                    horizonte,
+                    f"fin_{tag}"
+                )
+
+                duracion = modelo.NewIntVar(
+                    1,
+                    1440,
+                    f"dur_{tag}"
+                )
+
+                modelo.Add(
+                    inicio == sum(
+                        x * s
+                        for x, _, _, s, _ in opciones
+                    )
+                )
+
+                modelo.Add(
+                    fin == sum(
+                        x * e
+                        for x, _, _, _, e in opciones
+                    )
+                )
+
+                intervalo = modelo.NewIntervalVar(
+                    inicio,
+                    duracion,
+                    fin,
+                    f"clase_{tag}"
+                )
+
+                recursos["G", g].append(intervalo)
+
+                for d in docentes:
+                    recursos["D", d].append(intervalo)
+
+                # =================================
+                # 3. ASIGNACIÓN DE AULAS Y TALLERES
+                # =================================
+
+                elecciones = []
+
+                for rol, candidatos in enumerate(
+                    bloque["espacios"]
+                ):
+
+                    variables = []
+
+                    for e in sorted(set(candidatos)):
+
+                        if e not in E:
+                            continue
+
+                        p = modelo.NewBoolVar(
+                            f"esp_{tag}_{rol}_{e}"
+                        )
+
+                        opt = modelo.NewOptionalIntervalVar(
+                            inicio,
+                            duracion,
+                            fin,
+                            p,
+                            f"uso_{tag}_{rol}_{e}"
+                        )
+
+                        recursos["E", e].append(opt)
+
+                        variables.append((e, p))
+
+                    if not variables:
+
+                        salida["estado"] = "SIN_CANDIDATOS"
+
+                        salida["errores"].append(
+                            f"Grupo {g}: bloque sin "
+                            "espacio activo."
+                        )
+
+                        return salida
+
+                    modelo.AddExactlyOne([
+                        p for _, p in variables
+                    ])
+
+                    elecciones.append(variables)
+
+                # Reducir combinaciones equivalentes.
+
+                firma = (
+                    h,
+                    tuple(
+                        tuple(sorted(set(c)))
+                        for c in bloque["espacios"]
+                    )
+                )
+
+                if firma in anteriores:
+
+                    modelo.Add(
+                        anteriores[firma] < inicio
+                    )
+
+                anteriores[firma] = inicio
+
+                sesiones.append((
+                    i,
+                    b,
+                    demanda,
+                    h,
+                    opciones,
+                    elecciones
+                ))
+
+            # =====================================
+            # 4. DISTRIBUCIÓN DE ASIGNATURAS
+            # =====================================
+
+            if demanda["regla"] in (
+                "REGULAR",
+                "LABORATORIO"
+            ):
+
+                for xs in por_dia.values():
+
+                    modelo.Add(sum(xs) <= 1)
+
+        # =========================================
+        # 5. RESTRICCIÓN DE CERO CHOQUES
+        # =========================================
+
+        for intervalos in recursos.values():
+
+            modelo.AddNoOverlap(intervalos)
+
+        def ocupado(xs, nombre):
+
+            o = modelo.NewBoolVar(nombre)
+
+            modelo.Add(o == sum(xs))
+
+            return o
+
+        # =========================================
+        # 6. HORARIO ESTUDIANTIL SIN HUECOS
+        # =========================================
+
+        for g, info in G.items():
+
+            j = info["jornada_id"]
+
+            semana = []
+
+            for dia in dias:
+
+                oc = [
+                    ocupado(
+                        cobertura_g[g, j, dia, n],
+                        f"g_{g}_{dia}_{n}"
+                    )
+                    for n in range(1, 9)
+                ]
+
+                modelo.Add(oc[0] == 1)
+
+                for a, b in zip(oc, oc[1:]):
+
+                    modelo.Add(a >= b)
+
+                modelo.Add(sum(oc) <= 8)
+
+                semana.extend(oc)
+
+            modelo.Add(sum(semana) <= 40)
+
+        # =========================================
+        # 7. EXCLUSIVIDAD DOCENTE
+        # =========================================
+
+        ocup_doc = {}
+        horas_doc = defaultdict(list)
+        prioridad = []
+
+        for d, j in sorted(pares_doc):
+
+            exclusivo = (
+                D[d]["tipo"] == "EXCLUSIVO"
+            )
+
+            turno = F[j, 1][2]
+
+            for dia in dias:
+
+                oc = []
+
+                for n in range(1, 9):
+
+                    o = ocupado(
+                        cobertura_d[d, j, dia, n],
+                        f"d_{d}_{j}_{dia}_{n}"
+                    )
+
+                    ocup_doc[d, j, dia, n] = o
+
+                    oc.append(o)
+
+                    horas_doc[d].append(o)
+
+                    if not exclusivo:
+
+                        prioridad.append(
+                            (n - 1) * o
+                        )
+
+                if exclusivo:
+
+                    for a, b in zip(oc, oc[1:]):
+
+                        if turno == "MATUTINA":
+
+                            modelo.Add(a <= b)
+
+                        else:
+
+                            modelo.Add(a >= b)
+
+        # =========================================
+        # 8. HORAS PAGADAS Y SOBRECARGA
+        # =========================================
+
+        for d, horas in horas_doc.items():
+
+            if not D[d]["permitir_sobrecarga"]:
+
+                modelo.Add(
+                    sum(horas)
+                    <= D[d]["horas_pagadas"]
+                )
+
+        # =========================================
+        # 9. OBJETIVO DE OPTIMIZACIÓN
+        # =========================================
+
+        modelo.Minimize(sum(prioridad))
+
+        solver = cp_model.CpSolver()
+
+        solver.parameters.max_time_in_seconds = (
+            float(segundos)
+        )
+
+        solver.parameters.num_search_workers = min(
+            8,
+            os.cpu_count() or 1
+        )
+
+        estado = solver.Solve(modelo)
+
+        salida["estado"] = solver.StatusName(estado)
+
+        salida["segundos"] = solver.WallTime()
+
+        if estado not in (
+            cp_model.OPTIMAL,
+            cp_model.FEASIBLE
+        ):
+
+            return salida
+
+        salida["objetivo"] = solver.ObjectiveValue()
+
+        salida["cota"] = solver.BestObjectiveBound()
+
+        # =========================================
+        # 10. EXTRAER HORARIO GENERADO
+        # =========================================
+
+        control = defaultdict(list)
+
+        h_grupo = Counter()
+        h_doc = Counter()
+
+        for (
+            i,
+            b,
+            demanda,
+            h,
+            opciones,
+            elecciones
+        ) in sesiones:
+
+            _, dia, n, ini, fin = next(
+                o for o in opciones
+                if solver.Value(o[0])
+            )
+
+            espacios = tuple(
+                next(
+                    e for e, p in vs
+                    if solver.Value(p)
+                )
+                for vs in elecciones
+            )
+
+            g = demanda["grupo_id"]
+            j = demanda["jornada_id"]
+
+            docentes = tuple(
+                demanda["docente_ids"]
+            )
+
+            salida["filas"].append(
+                dict(
+                    demanda_id=i,
+                    bloque_id=b,
+                    dia=dia,
+                    grupo_id=g,
+                    jornada_id=j,
+                    franja_inicio=n,
+                    duracion=h,
+                    inicio_min=F[j, n][0],
+                    fin_min=F[j, n + h - 1][1],
+                    materia_ids=tuple(
+                        demanda["materia_ids"]
+                    ),
+                    docente_ids=docentes,
+                    espacio_ids=espacios,
+                    regla=demanda["regla"]
+                )
+            )
+
+            h_grupo[g] += h
+
+            for d in docentes:
+
+                h_doc[d] += h
+
+            for recurso in [
+                ("G", g),
+                *[("D", d) for d in docentes],
+                *[("E", e) for e in espacios]
+            ]:
+
+                control[recurso].append(
+                    (ini, fin)
+                )
+
+        # =========================================
+        # 11. VERIFICACIÓN ADICIONAL DEL RESULTADO
+        # =========================================
+
+        for recurso, intervalos in control.items():
+
+            orden = sorted(intervalos)
+
+            if any(
+                a[1] > b[0]
+                for a, b in zip(
+                    orden,
+                    orden[1:]
+                )
+            ):
+
+                salida["errores"].append(
+                    f"Choque detectado al extraer: "
+                    f"{recurso}"
+                )
+
+        if (
+            dict(h_grupo) != r["horas_grupo"]
+            or dict(h_doc) != r["horas_docente"]
+        ):
+
+            salida["errores"].append(
+                "La propuesta no conserva "
+                "la carga semanal."
+            )
+
+        if salida["errores"]:
+
+            salida.update(
+                estado="ERROR_EXTRACCION",
+                filas=[]
+            )
+
+            return salida
+
+        # =========================================
+        # 12. ALERTAS ENTRE JORNADAS
+        # =========================================
+
+        if alertar_transicion:
+
+            for d in D:
+
+                for dia in dias:
+
+                    manana = any(
+                        solver.Value(o)
+                        for (dd, j, di, n), o
+                        in ocup_doc.items()
+                        if dd == d
+                        and di == dia
+                        and n == 8
+                        and F[j, n][2] == "MATUTINA"
+                    )
+
+                    tarde = any(
+                        solver.Value(o)
+                        for (dd, j, di, n), o
+                        in ocup_doc.items()
+                        if dd == d
+                        and di == dia
+                        and n == 1
+                        and F[j, n][2] == "VESPERTINA"
+                    )
+
+                    if manana and tarde:
+
+                        salida["alertas"].append(
+                            f"{D[d]['nombre']} · "
+                            f"{DIAS[dia]}: "
+                            "8ª matutina y 1ª vespertina."
+                        )
+
+        salida["filas"].sort(
+            key=lambda f: (
+                f["dia"],
+                f["inicio_min"],
+                f["grupo_id"]
+            )
+        )
+
+        return salida
+
+
+    def generar_horario_visual(self):
+
+        import threading
+        from queue import Queue, Empty
+
+        if getattr(self, "_motor_en_curso", False):
+
+            print(
+                "Ya existe una generación en ejecución."
+            )
+
+            return
+
+        valor = input(
+            "Año académico "
+            "(Enter = único activo): "
+        ).strip()
+
+        tiempo = input(
+            "Tiempo máximo del solver en segundos "
+            "(Enter = 120): "
+        ).strip()
+
+        if (
+            valor and (
+                not valor.isdigit()
+                or not 2000 <= int(valor) <= 2100
+            )
+            or tiempo and (
+                not tiempo.isdigit()
+                or not 10 <= int(tiempo) <= 900
+            )
+        ):
+
+            print("Año o tiempo inválido.")
+
+            return
+
+        alerta = input(
+            "Alertar transición entre jornadas (S/n): "
+        ).strip().casefold()
+
+        if alerta not in ("", "s", "n"):
+
+            print("Respuesta inválida.")
+
+            return
+
+        entrada = self.preparar_entrada_motor(
+            int(valor) if valor else None
+        )
+
+        if entrada["errores"]:
+
+            tabla(
+                ("Diagnóstico bloqueante",),
+                [
+                    (e,)
+                    for e in entrada["errores"]
+                ]
+            )
+
+            print(
+                "Generación bloqueada. "
+                "Complete los datos reales."
+            )
+
+            return
+
+        # Leer nombres reales de asignaturas.
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                cur.execute(
+                    "SELECT id, nombre FROM materias"
+                )
+
+                entrada["materias"] = dict(
+                    cur.fetchall()
+                )
+
+        segundos = int(tiempo) if tiempo else 120
+
+        if not hasattr(self, "area"):
+
+            self._propuesta_motor = (
+                entrada,
+                self.resolver_horario_motor(
+                    entrada,
+                    segundos,
+                    alerta != "n"
+                )
+            )
+
+            self.ver_propuesta_motor()
+
+            return
+
+        # =========================================
+        # EJECUCIÓN EN SEGUNDO PLANO
+        # =========================================
+
+        cola = Queue()
+
+        self._motor_en_curso = True
+        self._propuesta_motor = None
+
+        etiqueta = self.ctk.CTkLabel(
+            self.area,
+            text=(
+                "Generando propuesta académica. "
+                "Puede navegar por el sistema."
+            ),
+            text_color=self.colores["verde"],
+            wraplength=750
+        )
+
+        etiqueta.pack(
+            anchor="w",
+            padx=25,
+            pady=12
+        )
+
+        def trabajo():
+
+            try:
+
+                res = self.resolver_horario_motor(
+                    entrada,
+                    segundos,
+                    alerta != "n"
+                )
+
+            except Exception as error:
+
+                res = dict(
+                    estado="ERROR",
+                    filas=[],
+                    errores=[str(error)],
+                    alertas=[],
+                    segundos=0
+                )
+
+            cola.put(res)
+
+        def consultar():
+
+            try:
+
+                res = cola.get_nowait()
+
+            except Empty:
+
+                self.ventana.after(
+                    300,
+                    consultar
+                )
+
+                return
+
+            self._motor_en_curso = False
+
+            self._propuesta_motor = (
+                entrada,
+                res
+            )
+
+            if etiqueta.winfo_exists():
+
+                etiqueta.configure(
+                    text=(
+                        "Generación finalizada · "
+                        f"{res['estado']}."
+                    )
+                )
+
+                self.ctk.CTkButton(
+                    self.area,
+                    text="Consultar resultado",
+                    command=self.ver_propuesta_motor,
+                    fg_color=self.colores["verde"]
+                ).pack(
+                    anchor="w",
+                    padx=25,
+                    pady=10
+                )
+
+        threading.Thread(
+            target=trabajo,
+            daemon=True
+        ).start()
+
+        self.ventana.after(
+            300,
+            consultar
+        )
+
+
+    def ver_propuesta_motor(self):
+
+        visual = hasattr(self, "area")
+
+        if visual:
+
+            self.encabezado_visual(
+                "Propuesta de horario",
+                "Solo en memoria · no publicada"
+            )
+
+        propuesta = getattr(
+            self,
+            "_propuesta_motor",
+            None
+        )
+
+        if propuesta is None:
+
+            msj = (
+                "El motor está trabajando."
+                if getattr(
+                    self,
+                    "_motor_en_curso",
+                    False
+                )
+                else
+                "Todavía no existe una propuesta."
+            )
+
+            if visual:
+
+                self.mostrar_resultado_visual(msj)
+
+            else:
+
+                print(msj)
+
+            return
+
+        entrada, res = propuesta
+
+        resumen = (
+            f"Periodo: {entrada['anio']} | "
+            f"Estado: {res['estado']} | "
+            f"Bloques: {len(res['filas'])} | "
+            f"Tiempo del solver: "
+            f"{res['segundos']:.1f} s"
+        )
+
+        if res["estado"] == "UNKNOWN":
+
+            resumen += (
+                " · Búsqueda inconclusa; "
+                "no demuestra inviabilidad."
+            )
+
+        if res["estado"] == "INFEASIBLE":
+
+            resumen += (
+                " · No existe solución bajo las "
+                "restricciones de este modelo."
+            )
+
+        if res["estado"] == "FEASIBLE":
+
+            resumen += (
+                " · Solución válida; "
+                "optimalidad no demostrada."
+            )
+
+        if res["estado"] == "OPTIMAL":
+
+            resumen += (
+                " · Óptima para el objetivo "
+                "de prioridad temprana."
+            )
+
+        if visual:
+
+            self.mostrar_resultado_visual(resumen)
+
+        else:
+
+            print(resumen)
+
+        mostrar = (
+            self.tabla_visual
+            if visual else tabla
+        )
+
+        avisos = [
+            ("ERROR", e)
+            for e in res["errores"]
+        ] + [
+            ("ALERTA", a)
+            for a in res["alertas"]
+        ]
+
+        if avisos:
+
+            mostrar(
+                ("Tipo", "Detalle"),
+                avisos
+            )
+
+        if res["filas"]:
+
+            filas = []
+
+            for f in res["filas"]:
+
+                g = entrada["grupos"][f["grupo_id"]]
+
+                filas.append((
+                    DIAS[f["dia"]],
+                    g["nombre"],
+                    g["turno"],
+                    (
+                        f"{hhmm(f['inicio_min'])} - "
+                        f"{hhmm(f['fin_min'])}"
+                    ),
+                    f["duracion"],
+                    " / ".join(
+                        entrada["materias"].get(
+                            m, str(m)
+                        )
+                        for m in f["materia_ids"]
+                    ),
+                    " / ".join(
+                        entrada["docentes"][d]["nombre"]
+                        for d in f["docente_ids"]
+                    ),
+                    " / ".join(
+                        entrada["espacios"][e]["nombre"]
+                        for e in f["espacio_ids"]
+                    )
+                ))
+
+            mostrar(
+                (
+                    "Día",
+                    "Grupo",
+                    "Jornada",
+                    "Horario",
+                    "Horas",
+                    "Materia",
+                    "Docente(s)",
+                    "Espacio(s)"
+                ),
+                filas
+            )
 
 
     def preparar_entrada_motor(self, anio=None):
