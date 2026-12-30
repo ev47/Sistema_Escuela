@@ -3199,6 +3199,7 @@ class SistemaEscuelaConsola:
             "DOCENTES Y MATERIAS",
 
             [
+                ("Reglas de asignaturas y bloques", self.reglas_asignaturas_visual),
                 ("Disponibilidad semanal docente", self.disponibilidad_docente_visual),
                 ("Contratación y exclusividad docente", self.configuracion_docente_visual),
                 (
@@ -3222,6 +3223,758 @@ class SistemaEscuelaConsola:
                     self.agregar_especialidad
                 )
             ]
+        )
+
+
+    def reglas_asignaturas_visual(self):
+
+        from tkinter import StringVar
+        import unicodedata
+
+        if not hasattr(self, "area"):
+
+            print("Esta operación requiere la interfaz gráfica.")
+
+            return
+
+        ctk = self.ctk
+
+        anio = 2027
+
+        self.encabezado_visual(
+            "Reglas de asignaturas",
+            f"Periodo académico {anio}"
+        )
+
+        conexion = self.conexion_academica()
+
+        reglas_validas = {
+
+            "REGULAR":
+                "Máximo una hora clase por día.",
+
+            "LABORATORIO":
+                "Un bloque de dos horas y las restantes en días distintos.",
+
+            "TALLER":
+                "Bloques de cuatro horas consecutivas el mismo día.",
+
+            "MODULO_DOBLE":
+                "Séptimo: tres bloques de cuatro horas con dos docentes y dos talleres."
+        }
+
+
+        # ========================================================
+        # LECTURA DE CATALOGOS Y CARGA REAL
+        # ========================================================
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+                    SELECT COUNT(*)
+                    FROM user_tables
+                    WHERE table_name IN (
+                        'REGLAS_MATERIA_PERIODO',
+                        'TIPOS_ESPACIO'
+                    )
+                """)
+
+                if cur.fetchone()[0] != 2:
+
+                    print(
+                        "Reglas de asignaturas pendientes "
+                        "de habilitar en Oracle."
+                    )
+
+                    return
+
+                cur.execute(
+                    """
+                    SELECT id
+                    FROM periodos_academicos
+                    WHERE anio = :anio
+                    AND estado = 'ACTIVO'
+                    """,
+                    anio=anio
+                )
+
+                p = cur.fetchone()
+
+                if p is None:
+
+                    print("No hay periodo activo.")
+
+                    return
+
+                periodo = p[0]
+
+                cur.execute(
+                    """
+                    SELECT
+                        m.id,
+                        m.nombre,
+                        v.grado,
+                        c.modalidad_id,
+                        v.modalidad,
+                        COUNT(DISTINCT v.grupo_id),
+                        SUM(v.horas_clase)
+                    FROM vw_carga_academica v
+                    JOIN materias m
+                        ON m.id = v.materia_id
+                    JOIN carga_academica c
+                        ON c.id = v.id
+                    WHERE v.anio = :anio
+                    GROUP BY
+                        m.id,
+                        m.nombre,
+                        v.grado,
+                        c.modalidad_id,
+                        v.modalidad
+                    ORDER BY m.nombre, v.grado, v.modalidad
+                    """,
+                    anio=anio
+                )
+
+                perfiles = cur.fetchall()
+
+                cur.execute(
+                    """
+                    SELECT
+                        materia_id,
+                        grado,
+                        modalidad_id,
+                        tipo_regla,
+                        tipo_espacio_id
+                    FROM reglas_materia_periodo
+                    WHERE periodo_id = :periodo
+                    """,
+                    periodo=periodo
+                )
+
+                guardadas = {
+                    (m, g, mo): (r, t)
+                    for m, g, mo, r, t in cur.fetchall()
+                }
+
+                cur.execute("""
+                    SELECT id, nombre, clase
+                    FROM tipos_espacio
+                    ORDER BY nombre
+                """)
+
+                tipos = cur.fetchall()
+
+                cur.execute(
+                    """
+                    SELECT
+                        v.materia_id,
+                        v.grado,
+                        c.modalidad_id,
+                        v.grupo_id,
+                        COUNT(*),
+                        COUNT(v.docente_id),
+                        COUNT(DISTINCT v.docente_id),
+                        SUM(v.horas_clase)
+                    FROM vw_carga_academica v
+                    JOIN carga_academica c
+                        ON c.id = v.id
+                    WHERE v.anio = :anio
+                    AND v.materia_id IS NOT NULL
+                    AND v.grupo_id IS NOT NULL
+                    GROUP BY
+                        v.materia_id,
+                        v.grado,
+                        c.modalidad_id,
+                        v.grupo_id
+                    """,
+                    anio=anio
+                )
+
+                demandas = cur.fetchall()
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM vw_carga_academica
+                    WHERE anio = :anio
+                    AND (
+                        materia_id IS NULL
+                        OR grupo_id IS NULL
+                        OR docente_id IS NULL
+                    )
+                    """,
+                    anio=anio
+                )
+
+                pendientes = cur.fetchone()[0]
+
+        print(
+            f"Registros pendientes de vincular: {pendientes}."
+        )
+
+        print(
+            "Las horas mostradas corresponden a carga docente."
+        )
+
+        if not perfiles:
+
+            print(
+                "No hay asignaturas vinculadas al catálogo real."
+            )
+
+            return
+
+
+        # ========================================================
+        # TABLA DINAMICA DE REGLAS
+        # ========================================================
+
+        cat = {
+            i: (n, c)
+            for i, n, c in tipos
+        }
+
+        opciones = {
+            f"{n} · {g}° · {modalidad} · ID {m}":
+                (m, n, g, mo, modalidad, sec, h)
+            for m, n, g, mo, modalidad, sec, h in perfiles
+        }
+
+        self.tabla_visual(
+            (
+                "Asignatura",
+                "Grado",
+                "Modalidad",
+                "Secciones vinculadas",
+                "Horas docentes",
+                "Regla",
+                "Tipo de espacio"
+            ),
+            [
+                (
+                    n,
+                    g,
+                    modalidad,
+                    sec,
+                    int(h),
+                    guardadas.get(
+                        (m, g, mo),
+                        ("Sin configurar", None)
+                    )[0],
+                    cat.get(
+                        guardadas.get(
+                            (m, g, mo),
+                            (None, None)
+                        )[1],
+                        ("—", None)
+                    )[0]
+                )
+                for m, n, g, mo, modalidad, sec, h in perfiles
+            ]
+        )
+
+
+        # ========================================================
+        # FORMULARIO DE CLASIFICACION
+        # ========================================================
+
+        form = ctk.CTkFrame(
+            self.area,
+            fg_color=self.colores["blanco"],
+            corner_radius=12
+        )
+
+        form.pack(
+            fill="x",
+            padx=25,
+            pady=15
+        )
+
+        def rotulo(texto):
+
+            ctk.CTkLabel(
+                form,
+                text=texto,
+                text_color=self.colores["texto"]
+            ).pack(
+                anchor="w",
+                padx=20,
+                pady=(10, 3)
+            )
+
+        elegido = StringVar(
+            value=next(iter(opciones))
+        )
+
+        regla = StringVar(
+            value="Seleccione regla"
+        )
+
+        espacio = StringVar(
+            value="Sin tipo asignado"
+        )
+
+        espacios = {
+            "Sin tipo asignado": None
+        }
+
+        espacios.update({
+            f"{n} · {c} · ID {i}": i
+            for i, n, c in tipos
+        })
+
+        rotulo("Asignatura, grado y modalidad")
+
+        selector = ctk.CTkOptionMenu(
+            form,
+            variable=elegido,
+            values=list(opciones),
+            fg_color=self.colores["verde"]
+        )
+
+        selector.pack(fill="x", padx=20)
+
+        rotulo("Regla de distribución semanal")
+
+        selector_regla = ctk.CTkOptionMenu(
+            form,
+            variable=regla,
+            values=["Seleccione regla", *reglas_validas],
+            fg_color=self.colores["verde"]
+        )
+
+        selector_regla.pack(fill="x", padx=20)
+
+        rotulo(
+            "Categoría de espacio requerido para el bloque especial"
+        )
+
+        ctk.CTkOptionMenu(
+            form,
+            variable=espacio,
+            values=list(espacios),
+            fg_color=self.colores["verde"]
+        ).pack(fill="x", padx=20)
+
+        informe = ctk.CTkLabel(
+            form,
+            text="",
+            wraplength=750,
+            justify="left"
+        )
+
+        informe.pack(
+            fill="x",
+            padx=20,
+            pady=12
+        )
+
+        actual = {
+            "opcion": None,
+            "base": None
+        }
+
+
+        # ========================================================
+        # VALIDACIONES PEDAGOGICAS
+        # ========================================================
+
+        def clave():
+
+            m, _, g, mo, _, _, _ = opciones[elegido.get()]
+
+            return (m, g, mo)
+
+
+        def patron(h, r):
+
+            if r == "REGULAR":
+
+                return 1 <= h <= 5
+
+            if r == "LABORATORIO":
+
+                return 2 <= h <= 6
+
+            if r == "TALLER":
+
+                return h > 0 and h % 4 == 0
+
+            if r == "MODULO_DOBLE":
+
+                return h == 12
+
+            return True
+
+
+        def obligatoria(n, g):
+
+            n = "".join(
+                c for c in unicodedata.normalize(
+                    "NFKD",
+                    n.casefold()
+                )
+                if not unicodedata.combining(c)
+            )
+
+            n = " ".join(n.split())
+
+            if (
+                n == "ciencias naturales"
+                or (
+                    n == "tecnologia"
+                    and int(g) in (7, 8, 9)
+                )
+            ):
+
+                return "LABORATORIO"
+
+            if (
+                int(g) == 7
+                and n.startswith(
+                    ("modulos basic", "modulo basic")
+                )
+            ):
+
+                return "MODULO_DOBLE"
+
+            return None
+
+
+        # ========================================================
+        # DIAGNOSTICO DE INCONSISTENCIAS
+        # ========================================================
+
+        def actualizar(_=None):
+
+            r = regla.get()
+
+            m, n, g, mo, modalidad, sec, h = opciones[
+                elegido.get()
+            ]
+
+            filas = [
+                x for x in demandas
+                if x[:3] == (m, g, mo)
+            ]
+
+            simples = [
+                x[-1]
+                for x in filas
+                if x[4] == x[5]
+                and x[6] == 1
+            ]
+
+            alertas = sum(
+                not patron(v, r)
+                for v in simples
+            )
+
+            forzada = obligatoria(n, g)
+
+            mensaje = reglas_validas.get(
+                r,
+                "Seleccione la regla pedagógica correspondiente."
+            )
+
+            if forzada:
+
+                mensaje += (
+                    f"\\nRegla institucional reconocida: {forzada}."
+                )
+
+            mensaje += (
+                f"\\nCombinaciones vinculadas con un docente: "
+                f"{len(simples)}; incompatibles: {alertas}."
+            )
+
+            mensaje += (
+                f"\\nCombinaciones con varios docentes "
+                f"o enlaces incompletos: {len(filas) - len(simples)}."
+            )
+
+            if r == "MODULO_DOBLE":
+
+                mensaje += (
+                    "\\nEl emparejamiento doble se configurará por sección; "
+                    "no se suman horas docentes como horas del alumno."
+                )
+
+            informe.configure(text=mensaje)
+
+
+        def cargar(_=None):
+
+            if (
+                actual["opcion"] is not None
+                and (
+                    regla.get(),
+                    espacio.get()
+                ) != actual["base"]
+            ):
+
+                if not self.messagebox.askyesno(
+                    "Cambios sin guardar",
+                    "¿Descartar cambios de esta regla?",
+                    parent=self.ventana
+                ):
+
+                    elegido.set(actual["opcion"])
+
+                    return
+
+            r, t = guardadas.get(
+                clave(),
+                ("Seleccione regla", None)
+            )
+
+            regla.set(r)
+
+            espacio.set(
+                next(
+                    (
+                        k for k, v in espacios.items()
+                        if v == t
+                    ),
+                    "Sin tipo asignado"
+                )
+            )
+
+            actual.update(
+                opcion=elegido.get(),
+                base=(regla.get(), espacio.get())
+            )
+
+            actualizar()
+
+
+        def error(texto):
+
+            self.messagebox.showwarning(
+                "Revisar regla",
+                texto,
+                parent=self.ventana
+            )
+
+
+        # ========================================================
+        # GUARDADO DE REGLAS EN ORACLE
+        # ========================================================
+
+        def guardar():
+
+            m, n, g, mo, _, _, _ = opciones[
+                elegido.get()
+            ]
+
+            r = regla.get()
+
+            t = espacios[espacio.get()]
+
+            if r not in reglas_validas:
+
+                error("Seleccione una regla.")
+
+                return
+
+            forzada = obligatoria(n, g)
+
+            if forzada and r != forzada:
+
+                error(
+                    f"La regla institucional de esta asignatura es {forzada}."
+                )
+
+                return
+
+            if r == "MODULO_DOBLE" and (
+                int(g) != 7 or t is not None
+            ):
+
+                error(
+                    "El módulo doble corresponde a séptimo "
+                    "y sus dos talleres se vinculan por separado."
+                )
+
+                return
+
+            if r == "TALLER" and (
+                t is None or cat[t][1] != "TALLER"
+            ):
+
+                error("Seleccione una categoría de taller.")
+
+                return
+
+            if r == "LABORATORIO" and (
+                t is None
+                or cat[t][1] not in ("LABORATORIO", "TALLER")
+            ):
+
+                error(
+                    "Seleccione una categoría de laboratorio "
+                    "o taller para la práctica."
+                )
+
+                return
+
+            params = dict(
+                periodo=periodo,
+                materia=m,
+                grado=g,
+                modalidad=mo,
+                regla=r,
+                espacio=t
+            )
+
+            try:
+
+                with self.repo.transaccion(escritura=True):
+
+                    with conexion.cursor() as cur:
+
+                        cur.execute(
+                            """
+                            SELECT id
+                            FROM periodos_academicos
+                            WHERE id = :p
+                            AND estado = 'ACTIVO'
+                            FOR UPDATE
+                            """,
+                            p=periodo
+                        )
+
+                        if cur.fetchone() is None:
+
+                            raise RuntimeError("Periodo cerrado")
+
+                        cur.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM vw_carga_academica v
+                            JOIN carga_academica c
+                                ON c.id = v.id
+                            WHERE v.anio = :anio
+                            AND v.materia_id = :materia
+                            AND v.grado = :grado
+                            AND c.modalidad_id = :modalidad
+                            """,
+                            anio=anio,
+                            materia=m,
+                            grado=g,
+                            modalidad=mo
+                        )
+
+                        if cur.fetchone()[0] == 0:
+
+                            raise RuntimeError("Perfil no vigente")
+
+                        cur.execute(
+                            """
+                            SELECT tipo_regla, tipo_espacio_id
+                            FROM reglas_materia_periodo
+                            WHERE periodo_id = :periodo
+                            AND materia_id = :materia
+                            AND grado = :grado
+                            AND modalidad_id = :modalidad
+                            FOR UPDATE
+                            """,
+                            periodo=periodo,
+                            materia=m,
+                            grado=g,
+                            modalidad=mo
+                        )
+
+                        previo = cur.fetchone()
+
+                        if previo != guardadas.get((m, g, mo)):
+
+                            raise RuntimeError("Regla modificada")
+
+                        if previo is None:
+
+                            cur.execute(
+                                """
+                                INSERT INTO reglas_materia_periodo (
+                                    periodo_id,
+                                    materia_id,
+                                    grado,
+                                    modalidad_id,
+                                    tipo_regla,
+                                    tipo_espacio_id
+                                )
+                                VALUES (
+                                    :periodo,
+                                    :materia,
+                                    :grado,
+                                    :modalidad,
+                                    :regla,
+                                    :espacio
+                                )
+                                """,
+                                params
+                            )
+
+                        else:
+
+                            cur.execute(
+                                """
+                                UPDATE reglas_materia_periodo
+                                SET
+                                    tipo_regla = :regla,
+                                    tipo_espacio_id = :espacio
+                                WHERE periodo_id = :periodo
+                                AND materia_id = :materia
+                                AND grado = :grado
+                                AND modalidad_id = :modalidad
+                                """,
+                                params
+                            )
+
+                        if cur.rowcount != 1:
+
+                            raise RuntimeError("No guardado")
+
+            except Exception:
+
+                error(
+                    "No se pudo guardar. Verifique el periodo "
+                    "y recargue el catálogo."
+                )
+
+                return
+
+            self.messagebox.showinfo(
+                "Guardado",
+                "Regla registrada. Las alertas de carga deberán "
+                "resolverse antes de generar horarios.",
+                parent=self.ventana
+            )
+
+            self.ejecutar_visual(
+                "Reglas de asignaturas",
+                self.reglas_asignaturas_visual
+            )
+
+
+        selector.configure(command=cargar)
+
+        selector_regla.configure(command=actualizar)
+
+        cargar()
+
+        ctk.CTkButton(
+            form,
+            text="Guardar regla",
+            command=guardar,
+            fg_color=self.colores["verde"],
+            height=42
+        ).pack(
+            anchor="w",
+            padx=20,
+            pady=15
         )
 
 
