@@ -14626,6 +14626,10 @@ class SistemaEscuelaConsola:
                     self.exportar_excel_oficial_visual
                 ),
                 (
+                    "Enviar horarios oficiales por correo",
+                    self.notificaciones_horarios_visual
+                ),
+                (
                     "Exportar horario guardado a Excel",
                     self.exportar_excel
                 ),
@@ -15788,6 +15792,7 @@ class SistemaEscuelaConsola:
 
         if accion in (
             "GESTION_ACADEMICA",
+            "ENVIAR_HORARIOS",
             "SOLICITAR_REVISION",
             "APROBAR_HORARIO",
             "RECHAZAR_HORARIO",
@@ -18488,6 +18493,1325 @@ class SistemaEscuelaConsola:
         libro.close()
 
         return salida.getvalue()
+
+
+
+    # ============================================================
+    # 4.5 - NOTIFICACIONES DE HORARIOS OFICIALES
+    # ============================================================
+
+    def correo_notificacion_valido(self, valor):
+
+        from email.headerregistry import Address
+        from email.errors import HeaderParseError
+
+        correo = str(valor or "").strip()
+
+        if (
+            not correo
+            or len(correo) > 254
+            or not correo.isascii()
+        ):
+            return None
+
+        if any(
+            c.isspace() or ord(c) < 33
+            for c in correo
+        ):
+            return None
+
+        try:
+
+            a = Address(addr_spec=correo)
+
+            if (
+                not a.username
+                or not a.domain
+                or "." not in a.domain
+                or a.addr_spec != correo
+                or correo.count("@") != 1
+            ):
+                return None
+
+        except (ValueError, TypeError, HeaderParseError):
+
+            return None
+
+        return correo
+
+
+    # ============================================================
+    # CONFIGURACION SMTP SEGURA
+    # ============================================================
+
+    def configurar_smtp_horarios(self):
+
+        import os
+
+        if os.environ.get(
+            "ASIGNADOC_SMTP_HABILITADO", ""
+        ).upper() != "SI":
+
+            raise ValueError("SMTP está deshabilitado.")
+
+        host = os.environ.get(
+            "ASIGNADOC_SMTP_HOST", ""
+        ).strip()
+
+        modo = os.environ.get(
+            "ASIGNADOC_SMTP_MODO", ""
+        ).upper()
+
+        usuario = os.environ.get(
+            "ASIGNADOC_SMTP_USUARIO", ""
+        ).strip()
+
+        clave = os.environ.get(
+            "ASIGNADOC_SMTP_CLAVE", ""
+        )
+
+        remitente = self.correo_notificacion_valido(
+            os.environ.get("ASIGNADOC_SMTP_REMITENTE")
+        )
+
+        if modo not in ("SSL", "STARTTLS"):
+
+            raise ValueError(
+                "Configure SSL o STARTTLS."
+                " No se admite SMTP sin cifrado."
+            )
+
+        puerto = int(
+            os.environ.get(
+                "ASIGNADOC_SMTP_PUERTO",
+                "465" if modo == "SSL" else "587"
+            )
+        )
+
+        if (
+            not host
+            or not usuario
+            or not clave
+            or not remitente
+            or not 1 <= puerto <= 65535
+        ):
+
+            raise ValueError(
+                "Configuración SMTP incompleta."
+            )
+
+        return dict(
+            host=host,
+            puerto=puerto,
+            modo=modo,
+            usuario=usuario,
+            clave=clave,
+            remitente=remitente
+        )
+
+
+    # ============================================================
+    # DESTINATARIOS VINCULADOS A ORACLE
+    # ============================================================
+
+    def destinatarios_horarios_cursor(
+        self,
+        cur,
+        identificador,
+        v
+    ):
+
+        from collections import defaultdict
+
+        cur.execute("""
+
+            SELECT
+                id,
+                docente_id,
+                correo
+            FROM usuarios_sistema
+            WHERE rol = 'DOCENTE'
+            AND estado = 'ACTIVO'
+            AND docente_id IS NOT NULL
+
+        """)
+
+        cuentas = defaultdict(list)
+        propietarios = defaultdict(set)
+
+        for uid, did, correo in cur.fetchall():
+
+            correo = self.correo_notificacion_valido(
+                correo
+            )
+
+            cuentas[did].append(
+                (uid, correo)
+            )
+
+            if correo:
+
+                propietarios[
+                    correo.casefold()
+                ].add(did)
+
+        cur.execute("""
+
+            SELECT docente_id, estado
+
+            FROM notificaciones_horario
+
+            WHERE horario_id = :h
+
+        """, h=identificador)
+
+        historial = dict(cur.fetchall())
+
+        nombres = {
+
+            f["docente_id"]: f["docente"]
+
+            for f in v["filas"]
+
+        }
+
+        resultado = {}
+
+        for did, nombre in nombres.items():
+
+            lista = cuentas.get(did, [])
+
+            uid = None
+            correo = None
+
+            if len(lista) != 1:
+
+                estado = (
+                    "SIN_CUENTA_ACTIVA"
+                    if not lista
+                    else "CUENTAS_AMBIGUAS"
+                )
+
+            else:
+
+                uid, correo = lista[0]
+
+                if correo is None:
+
+                    estado = "CORREO_NO_VALIDO"
+
+                elif len(
+                    propietarios[correo.casefold()]
+                ) != 1:
+
+                    estado = "CORREO_COMPARTIDO"
+
+                else:
+
+                    estado = "PENDIENTE"
+
+            if did in historial:
+
+                estado = historial[did]
+
+            resultado[did] = dict(
+                nombre=nombre,
+                usuario_id=uid,
+                correo=correo,
+                estado=estado
+            )
+
+        return resultado
+
+
+    def listar_destinatarios_horarios(
+        self,
+        identificador
+    ):
+
+        p = self.sesion_rbac()
+
+        if not self.permiso_rbac(
+            p, "ENVIAR_HORARIOS"
+        ):
+
+            self.auditar_denegacion(
+                "ENVIAR_HORARIOS"
+            )
+
+            raise PermissionError(
+                "El envío requiere autorización administrativa."
+            )
+
+        v = self.consultar_publicacion_rbac(
+            identificador
+        )
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                p = self.sesion_rbac_cursor(cur)
+
+                if (
+                    not self.permiso_rbac(
+                        p, "ENVIAR_HORARIOS"
+                    )
+                    or p["id"] != v["usuario_id"]
+                    or p["version_sesion"] != v["version_sesion"]
+                ):
+
+                    raise PermissionError(
+                        "Sesión cambiada."
+                    )
+
+                resultado = self.destinatarios_horarios_cursor(
+                    cur,
+                    identificador,
+                    v
+                )
+
+        return v, resultado
+
+
+    # ============================================================
+    # RESERVA TRANSACCIONAL CONTRA ENVIOS DUPLICADOS
+    # ============================================================
+
+    def reservar_envio_horario(
+        self,
+        identificador,
+        did,
+        esperado,
+        v,
+        mensaje_id
+    ):
+
+        conexion = self.conexion_academica()
+
+        with self.transaccion_sensible("ENVIAR_HORARIOS"):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+
+                    LOCK TABLE usuarios_sistema
+                    IN SHARE ROW EXCLUSIVE MODE NOWAIT
+
+                """)
+
+                p = self.sesion_rbac_cursor(
+                    cur,
+                    bloquear=True
+                )
+
+                if (
+                    not self.permiso_rbac(
+                        p, "ENVIAR_HORARIOS"
+                    )
+                    or p["id"] != v["usuario_id"]
+                    or p["version_sesion"] != v["version_sesion"]
+                ):
+
+                    raise PermissionError(
+                        "Sesión cambiada."
+                    )
+
+                cur.execute("""
+
+                    SELECT huella_propuesta
+
+                    FROM horarios_generados
+
+                    WHERE id = :h
+                    AND estado = 'PUBLICADO'
+
+                    FOR UPDATE
+
+                """, h=identificador)
+
+                fila = cur.fetchone()
+
+                if not fila or fila[0] != v["huella"]:
+
+                    raise RuntimeError(
+                        "La publicación dejó de estar vigente."
+                    )
+
+                actual = self.destinatarios_horarios_cursor(
+                    cur,
+                    identificador,
+                    v
+                ).get(did)
+
+                if (
+                    not actual
+                    or actual["estado"] != "PENDIENTE"
+                    or actual["usuario_id"] != esperado["usuario_id"]
+                    or actual["correo"] != esperado["correo"]
+                ):
+
+                    raise RuntimeError(
+                        "El destinatario o el historial cambió."
+                    )
+
+                # Oracle deberá tener una restricción UNIQUE
+                # sobre horario_id y docente_id.
+
+                cur.execute("""
+
+                    INSERT INTO notificaciones_horario (
+                        horario_id,
+                        docente_id,
+                        usuario_id,
+                        actor_id,
+                        correo_destino,
+                        mensaje_id,
+                        estado,
+                        fecha_creacion
+                    )
+
+                    VALUES (
+                        :h, :d, :u, :a, :c, :m,
+                        'RESERVADO', SYSTIMESTAMP
+                    )
+
+                """,
+
+                    h=identificador,
+                    d=did,
+                    u=actual["usuario_id"],
+                    a=p["id"],
+                    c=actual["correo"],
+                    m=mensaje_id
+
+                )
+
+                self.registrar_auditoria_seguridad(
+                    cur,
+                    "ACADEMICA",
+                    "RESERVAR_ENVIO_HORARIO",
+                    "OK",
+                    actor=p["id"],
+                    objetivo=identificador,
+                    periodo=v["periodo_id"]
+                )
+
+        return p["id"]
+
+
+    # ============================================================
+    # PERSISTENCIA DEL RESULTADO SMTP
+    # ============================================================
+
+    def finalizar_envio_horario(
+        self,
+        identificador,
+        did,
+        mensaje_id,
+        estado,
+        actor,
+        periodo
+    ):
+
+        if estado not in (
+            "ACEPTADO_SMTP",
+            "RECHAZADO_SMTP",
+            "NO_ENVIADO",
+            "INCIERTO"
+        ):
+
+            raise ValueError(
+                "Estado de envío inválido."
+            )
+
+        conexion = self.conexion_academica()
+
+        # Finalizar una reserva existente no concede permiso
+        # para realizar nuevos envíos.
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+
+                    UPDATE notificaciones_horario
+
+                    SET
+                        estado = :e,
+                        fecha_resultado = SYSTIMESTAMP
+
+                    WHERE horario_id = :h
+                    AND docente_id = :d
+                    AND mensaje_id = :m
+                    AND actor_id = :a
+                    AND estado = 'RESERVADO'
+
+                """,
+
+                    e=estado,
+                    h=identificador,
+                    d=did,
+                    m=mensaje_id,
+                    a=actor
+
+                )
+
+                if cur.rowcount != 1:
+
+                    raise RuntimeError(
+                        "Reserva no localizada."
+                    )
+
+                self.registrar_auditoria_seguridad(
+                    cur,
+                    "ACADEMICA",
+                    "ENVIO_" + estado,
+                    "OK",
+                    actor=actor,
+                    objetivo=identificador,
+                    periodo=periodo
+                )
+
+
+    # ============================================================
+    # SERVICIO SMTP CON CIFRADO OBLIGATORIO
+    # ============================================================
+
+    def entregar_mensaje_smtp(
+        self,
+        cfg,
+        mensaje,
+        correo
+    ):
+
+        import ssl
+        import smtplib
+
+        servidor = None
+        iniciado = False
+
+        try:
+
+            contexto = ssl.create_default_context()
+
+            if cfg["modo"] == "SSL":
+
+                servidor = smtplib.SMTP_SSL(
+                    cfg["host"],
+                    cfg["puerto"],
+                    timeout=20,
+                    context=contexto
+                )
+
+            else:
+
+                servidor = smtplib.SMTP(
+                    cfg["host"],
+                    cfg["puerto"],
+                    timeout=20
+                )
+
+                servidor.ehlo()
+
+                if not servidor.has_extn("starttls"):
+
+                    raise RuntimeError(
+                        "STARTTLS no disponible."
+                    )
+
+                servidor.starttls(context=contexto)
+
+                servidor.ehlo()
+
+            servidor.login(
+                cfg["usuario"],
+                cfg["clave"]
+            )
+
+            iniciado = True
+
+            rechazados = servidor.send_message(
+                mensaje,
+                from_addr=cfg["remitente"],
+                to_addrs=[correo]
+            )
+
+            return (
+                "RECHAZADO_SMTP"
+                if rechazados
+                else "ACEPTADO_SMTP"
+            )
+
+        except smtplib.SMTPRecipientsRefused:
+
+            return "RECHAZADO_SMTP"
+
+        except smtplib.SMTPDataError as error:
+
+            if (
+                iniciado
+                and 400 <= error.smtp_code < 600
+            ):
+
+                return "RECHAZADO_SMTP"
+
+            return (
+                "INCIERTO"
+                if iniciado
+                else "NO_ENVIADO"
+            )
+
+        except Exception:
+
+            return (
+                "INCIERTO"
+                if iniciado
+                else "NO_ENVIADO"
+            )
+
+        finally:
+
+            if servidor is not None:
+
+                try:
+
+                    servidor.quit()
+
+                except Exception:
+
+                    try:
+
+                        servidor.close()
+
+                    except Exception:
+
+                        pass
+
+
+    # ============================================================
+    # GENERAR Y ENVIAR EL PDF INDIVIDUAL
+    # ============================================================
+
+    def enviar_horario_docente(
+        self,
+        identificador,
+        did,
+        esperado,
+        huella,
+        identidad,
+        cfg
+    ):
+
+        import os
+
+        from pathlib import Path
+        from email.message import EmailMessage
+        from email.utils import make_msgid
+
+        v = self.consultar_publicacion_rbac(
+            identificador
+        )
+
+        if (
+            v["rol"] not in (
+                "ADMINISTRADOR",
+                "JEFE_HORARIOS"
+            )
+            or v["huella"] != huella
+            or (
+                v["usuario_id"],
+                v["version_sesion"]
+            ) != identidad
+        ):
+
+            raise PermissionError(
+                "No se puede emitir esta publicación."
+            )
+
+        logo = os.environ.get(
+            "ASIGNADOC_LOGO"
+        ) or None
+
+        if logo and not Path(logo).is_file():
+
+            raise ValueError(
+                "No se encontró el logo configurado."
+            )
+
+        # El PDF contiene únicamente el horario del docente.
+
+        datos = self.construir_pdf_oficial(
+            v,
+            "DOCENTE",
+            did,
+            logo
+        )
+
+        correo = self.correo_notificacion_valido(
+            esperado["correo"]
+        )
+
+        if correo is None:
+
+            raise ValueError("Correo inválido.")
+
+        mensaje_id = make_msgid(
+            domain=cfg["remitente"].split("@", 1)[1]
+        )
+
+        mensaje = EmailMessage()
+
+        mensaje["From"] = cfg["remitente"]
+
+        mensaje["To"] = correo
+
+        mensaje["Message-ID"] = mensaje_id
+
+        mensaje["Subject"] = (
+            f"Horario oficial {v['anio']} "
+            f"- versión {v['version']}"
+        )
+
+        mensaje.set_content(
+
+            "Estimado/a docente:\n\n"
+
+            "Adjuntamos su horario oficial publicado por el "
+            "Instituto Técnico Primero de Mayo.\n\n"
+
+            f"Año lectivo: {v['anio']}\n"
+            f"Versión: {v['version']}\n\n"
+
+            "Atentamente,\n"
+
+            "AsignaDoc - Jefatura de Horarios."
+
+        )
+
+        mensaje.add_attachment(
+            datos,
+            maintype="application",
+            subtype="pdf",
+            filename=(
+                f"horario_{v['anio']}_docente_{did}.pdf"
+            )
+        )
+
+        # Sin reserva confirmada en Oracle no se envía correo.
+
+        actor = self.reservar_envio_horario(
+            identificador,
+            did,
+            esperado,
+            v,
+            mensaje_id
+        )
+
+        estado = self.entregar_mensaje_smtp(
+            cfg,
+            mensaje,
+            correo
+        )
+
+        try:
+
+            self.finalizar_envio_horario(
+                identificador,
+                did,
+                mensaje_id,
+                estado,
+                actor,
+                v["periodo_id"]
+            )
+
+        except Exception:
+
+            # No reenviar si no se logró persistir el resultado.
+
+            return "RESERVADO_REVISAR"
+
+        return estado
+
+
+    # ============================================================
+    # INTERFAZ DE NOTIFICACIONES
+    # ============================================================
+
+    def notificaciones_horarios_visual(self):
+
+        from tkinter import StringVar
+        from threading import Thread
+        from queue import Queue, Empty
+
+        if not hasattr(self, "ventana"):
+
+            print(
+                "Use la interfaz gráfica para enviar horarios."
+            )
+
+            return
+
+        try:
+
+            p = self.sesion_rbac()
+
+            if not self.permiso_rbac(
+                p, "ENVIAR_HORARIOS"
+            ):
+
+                self.auditar_denegacion(
+                    "ENVIAR_HORARIOS"
+                )
+
+                raise PermissionError(
+                    "Operación no autorizada."
+                )
+
+            if getattr(
+                self, "_motor_en_curso", False
+            ):
+
+                raise RuntimeError(
+                    "Espere a que termine el motor."
+                )
+
+            registros = self.listar_publicaciones_rbac()
+
+            if not registros:
+
+                self.messagebox.showinfo(
+                    "Notificaciones",
+                    "No hay publicaciones oficiales.",
+                    parent=self.ventana
+                )
+
+                return
+
+        except Exception:
+
+            self.messagebox.showerror(
+                "Notificaciones",
+                "Operación no disponible.",
+                parent=self.ventana
+            )
+
+            return
+
+        ctk = self.ctk
+
+        w = ctk.CTkToplevel(self.ventana)
+
+        w.title("Envío de horarios oficiales")
+        w.geometry("850x630")
+        w.transient(self.ventana)
+
+        versiones = {
+
+            f"{a} · versión {v} · ID {i}": i
+
+            for i, a, v in registros
+
+        }
+
+        sv = StringVar(
+            master=w,
+            value=next(iter(versiones))
+        )
+
+        sd = StringVar(master=w, value="")
+
+        disponibles = {}
+        seleccion = {}
+
+        en_curso = False
+
+        cola = Queue()
+
+
+        def texto(t):
+
+            ctk.CTkLabel(
+                w,
+                text=t
+            ).pack(
+                anchor="w",
+                padx=18,
+                pady=(10,2)
+            )
+
+
+        texto("Publicación oficial")
+
+        version_menu = ctk.CTkOptionMenu(
+            w,
+            variable=sv,
+            values=list(versiones),
+            command=lambda _: recargar()
+        )
+
+        version_menu.pack(
+            fill="x",
+            padx=18
+        )
+
+        texto("Destinatarios")
+
+        cuadro = ctk.CTkTextbox(
+            w,
+            height=250,
+            wrap="word"
+        )
+
+        cuadro.pack(
+            fill="both",
+            expand=True,
+            padx=18,
+            pady=5
+        )
+
+        selector = ctk.CTkComboBox(
+            w,
+            variable=sd,
+            values=["Sin pendientes"]
+        )
+
+        selector.pack(
+            fill="x",
+            padx=18,
+            pady=5
+        )
+
+        estado = ctk.CTkLabel(
+            w,
+            text="",
+            wraplength=800
+        )
+
+        estado.pack(pady=8)
+
+
+        def mostrar(t):
+
+            cuadro.configure(state="normal")
+
+            cuadro.delete("1.0", "end")
+
+            cuadro.insert("end", t)
+
+            cuadro.configure(state="disabled")
+
+
+        # CONSULTAR DESTINATARIOS REALES
+
+        def recargar():
+
+            nonlocal seleccion
+
+            disponibles.clear()
+
+            seleccion.clear()
+
+            sd.set("")
+
+            boton.configure(state="disabled")
+
+            try:
+
+                i = versiones[sv.get()]
+
+                v, todos = self.listar_destinatarios_horarios(i)
+
+                lineas = []
+
+                for did, d in sorted(
+
+                    todos.items(),
+
+                    key=lambda x: x[1]["nombre"].casefold()
+
+                ):
+
+                    lineas.append(
+                        f"{d['nombre']} · "
+                        f"{d['correo'] or 'Sin correo válido'} · "
+                        f"{d['estado']}"
+                    )
+
+                    if d["estado"] == "PENDIENTE":
+
+                        disponibles[did] = dict(d)
+
+                        seleccion[
+                            f"{d['nombre']} · ID {did}"
+                        ] = [did]
+
+                mostrar(
+                    "\n".join(lineas)
+                    or "No hay asignaciones."
+                )
+
+                if disponibles:
+
+                    seleccion = {
+
+                        "TODOS LOS PENDIENTES":
+                            list(disponibles),
+
+                        **seleccion
+
+                    }
+
+                    selector.configure(
+                        values=list(seleccion)
+                    )
+
+                    sd.set(next(iter(seleccion)))
+
+                    boton.configure(state="normal")
+
+                else:
+
+                    selector.configure(
+                        values=["Sin pendientes"]
+                    )
+
+                    sd.set("Sin pendientes")
+
+                estado.configure(
+                    text=(
+                        f"{len(disponibles)} docentes "
+                        "disponibles para envío."
+                    )
+                )
+
+            except Exception:
+
+                mostrar(
+                    "Consulta no disponible. "
+                    "Revise la migración de notificaciones."
+                )
+
+                estado.configure(
+                    text="No se puede enviar."
+                )
+
+
+        def cerrar():
+
+            if not en_curso:
+
+                w.destroy()
+
+
+        # ========================================================
+        # CONFIRMACION Y ENVIO EN SEGUNDO PLANO
+        # ========================================================
+
+        def iniciar():
+
+            nonlocal en_curso
+
+            if (
+                en_curso
+                or sd.get() not in seleccion
+            ):
+
+                return
+
+            try:
+
+                if getattr(
+                    self, "_motor_en_curso", False
+                ):
+
+                    raise RuntimeError(
+                        "Motor en curso."
+                    )
+
+                cfg = self.configurar_smtp_horarios()
+
+                i = versiones[sv.get()]
+
+                v, actuales = self.listar_destinatarios_horarios(i)
+
+                ids = list(
+                    seleccion[sd.get()]
+                )
+
+                plan = []
+
+                for did in ids:
+
+                    d = actuales.get(did)
+
+                    if (
+                        not d
+                        or d != disponibles[did]
+                        or d["estado"] != "PENDIENTE"
+                    ):
+
+                        raise RuntimeError(
+                            "Los destinatarios cambiaron."
+                        )
+
+                    plan.append(
+                        (did, dict(d))
+                    )
+
+            except Exception:
+
+                self.messagebox.showerror(
+                    "Notificaciones",
+                    "Revise la configuración SMTP y "
+                    "actualice los destinatarios.",
+                    parent=w
+                )
+
+                return
+
+            if not self.messagebox.askyesno(
+
+                "Confirmar envío real",
+
+                f"¿Enviar {len(plan)} correos individuales "
+                f"de la publicación {v['anio']} "
+                f"versión {v['version']}?\n\n"
+
+                "Se adjuntará exclusivamente el horario "
+                "de cada destinatario.",
+
+                parent=w
+
+            ):
+
+                return
+
+            en_curso = True
+
+            for control in (
+                boton,
+                refrescar,
+                version_menu,
+                selector
+            ):
+
+                control.configure(state="disabled")
+
+            estado.configure(
+                text="Enviando. No cierre el sistema."
+            )
+
+
+            def trabajo():
+
+                resultados = []
+
+                try:
+
+                    for did, d in plan:
+
+                        try:
+
+                            resultado = self.enviar_horario_docente(
+                                i,
+                                did,
+                                d,
+                                v["huella"],
+                                (
+                                    v["usuario_id"],
+                                    v["version_sesion"]
+                                ),
+                                cfg
+                            )
+
+                        except Exception:
+
+                            resultado = "NO_PROCESADO_REVISAR"
+
+                        resultados.append(
+                            (d["nombre"], resultado)
+                        )
+
+                        cola.put(
+                            (
+                                "progreso",
+                                len(resultados),
+                                len(plan)
+                            )
+                        )
+
+                        # Detener el lote ante un error
+                        # para evitar repetir fallos.
+
+                        if resultado != "ACEPTADO_SMTP":
+
+                            break
+
+                finally:
+
+                    cola.put(
+                        (
+                            "fin",
+                            resultados,
+                            len(plan)
+                        )
+                    )
+
+            Thread(
+                target=trabajo,
+                daemon=True
+            ).start()
+
+            w.after(150, revisar)
+
+
+        # ========================================================
+        # ACTUALIZAR INTERFAZ DESDE EL HILO PRINCIPAL
+        # ========================================================
+
+        def revisar():
+
+            nonlocal en_curso
+
+            try:
+
+                while True:
+
+                    mensaje = cola.get_nowait()
+
+                    if mensaje[0] == "progreso":
+
+                        estado.configure(
+                            text=(
+                                f"Procesados: {mensaje[1]} "
+                                f"de {mensaje[2]}."
+                            )
+                        )
+
+                    elif mensaje[0] == "fin":
+
+                        en_curso = False
+
+                        for control in (
+                            refrescar,
+                            version_menu,
+                            selector
+                        ):
+
+                            control.configure(state="normal")
+
+                        recargar()
+
+                        resultados, cantidad = mensaje[1:]
+
+                        aceptados = sum(
+
+                            e == "ACEPTADO_SMTP"
+
+                            for _, e in resultados
+
+                        )
+
+                        resumen = "\n".join(
+
+                            f"{n}: {e}"
+
+                            for n, e in resultados
+
+                        )
+
+                        mostrar(
+
+                            cuadro.get("1.0", "end").strip()
+
+                            + "\n\nRESULTADOS DEL ULTIMO ENVIO\n"
+
+                            + resumen
+
+                        )
+
+                        estado.configure(
+
+                            text=(
+                                f"Aceptados por SMTP: "
+                                f"{aceptados}/{cantidad}. "
+                                "Los no procesados siguen pendientes."
+                            )
+
+                        )
+
+                        return
+
+            except Empty:
+
+                pass
+
+            if en_curso:
+
+                w.after(150, revisar)
+
+
+        # ========================================================
+        # BOTONES DE ACCION
+        # ========================================================
+
+        acciones = ctk.CTkFrame(
+            w,
+            fg_color="transparent"
+        )
+
+        acciones.pack(pady=8)
+
+        refrescar = ctk.CTkButton(
+            acciones,
+            text="Actualizar",
+            command=recargar
+        )
+
+        refrescar.pack(
+            side="left",
+            padx=6
+        )
+
+        boton = ctk.CTkButton(
+            acciones,
+            text="Confirmar envío",
+            command=iniciar,
+            fg_color=self.colores["verde"]
+        )
+
+        boton.pack(
+            side="left",
+            padx=6
+        )
+
+        ctk.CTkButton(
+            acciones,
+            text="Cerrar",
+            command=cerrar
+        ).pack(
+            side="left",
+            padx=6
+        )
+
+        w.protocol(
+            "WM_DELETE_WINDOW",
+            cerrar
+        )
+
+        recargar()
+
+        if not w.winfo_viewable():
+
+            w.wait_visibility()
+
+        w.grab_set()
+
+        self.ventana.wait_window(w)
 
 
 # ============================================================
