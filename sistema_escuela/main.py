@@ -1420,12 +1420,25 @@ class SistemaEscuelaConsola:
             text_color="#A9C8D5"
         ).pack(pady=(0, 20))
 
-        ctk.CTkLabel(
+        try:
+
+            nombre = self.leer_configuracion_institucional()["nombre"]
+
+        except Exception:
+
+            nombre = "Configuración institucional pendiente"
+
+        self.etiqueta_institucion = ctk.CTkLabel(
             self.sidebar,
-            text="Instituto Técnico\\nPrimero de Mayo",
+            text=nombre,
             font=("Arial", 15),
-            text_color="#FFFFFF"
-        ).pack(pady=(0, 30))
+            text_color="#FFFFFF",
+            wraplength=225
+        )
+
+        self.etiqueta_institucion.pack(
+            pady=(0, 30)
+        )
 
         opciones = [
             ("Panel principal", self.panel_principal_visual),
@@ -1578,12 +1591,13 @@ class SistemaEscuelaConsola:
 
         self.encabezado_visual(
             "Panel principal",
-            "Resumen general de la gestión académica 2027"
+            "Resumen general de la gestión académica"
         )
 
         try:
 
-            datos = self.leer_carga_academica_bd()
+            anio = self.anio_activo_institucional()
+            datos = self.leer_carga_academica_bd(anio)
 
             self.estado_conexion.configure(
                 text="● Sistema activo",
@@ -1748,7 +1762,7 @@ class SistemaEscuelaConsola:
 
         ctk.CTkLabel(
             self.area,
-            text="Periodo académico 2027 | Carga semanal requerida",
+            text=f"Periodo académico {anio} | Carga semanal requerida",
             font=("Arial", 13),
             text_color=self.colores["gris"]
         ).pack(
@@ -2381,7 +2395,7 @@ class SistemaEscuelaConsola:
         )
 
 
-    def guardar_carga_academica(self, archivo, datos):
+    def guardar_carga_academica(self, archivo, datos, anio_esperado=None):
 
         import hashlib
         from pathlib import Path
@@ -2457,7 +2471,7 @@ class SistemaEscuelaConsola:
                     AND estado = 'ACTIVO'
                     FOR UPDATE
                     """,
-                    anio=2027
+                    anio=self.anio_activo_institucional(cursor, esperado=anio_esperado)
                 )
 
                 periodo = cursor.fetchone()
@@ -2465,7 +2479,7 @@ class SistemaEscuelaConsola:
                 if periodo is None:
 
                     raise ValueError(
-                        "No existe un periodo académico 2027 activo."
+                        "El periodo académico activo ya no está disponible."
                     )
 
                 periodo_id = periodo[0]
@@ -2699,7 +2713,7 @@ class SistemaEscuelaConsola:
         return len(datos)
 
 
-    def leer_carga_academica_bd(self):
+    def leer_carga_academica_bd(self, anio=None):
 
         conexion = self.conexion_academica()
 
@@ -2724,7 +2738,7 @@ class SistemaEscuelaConsola:
                     WHERE anio = :anio
                     ORDER BY fila_excel
                     """,
-                    anio=2027
+                    anio=self.anio_activo_institucional(cursor, esperado=anio)
                 )
 
                 filas = cursor.fetchall()
@@ -2765,6 +2779,7 @@ class SistemaEscuelaConsola:
 
         try:
 
+            anio = self.anio_activo_institucional()
             datos = self.leer_excel_academico(archivo)
 
             docentes = len({
@@ -2784,7 +2799,7 @@ class SistemaEscuelaConsola:
             respuesta = self.messagebox.askyesno(
                 "Confirmar importación académica",
                 (
-                    "Periodo académico: 2027\\n\\n"
+                    f"Periodo académico: {anio}\\n\\n"
                     f"Docentes / referencias: {docentes}\\n"
                     f"Asignaturas: {materias}\\n"
                     f"Registros: {len(datos)}\\n"
@@ -2801,7 +2816,8 @@ class SistemaEscuelaConsola:
 
             cantidad = self.guardar_carga_academica(
                 archivo,
-                datos
+                datos,
+                anio_esperado=anio
             )
 
             self.messagebox.showinfo(
@@ -2855,7 +2871,8 @@ class SistemaEscuelaConsola:
 
         try:
 
-            datos = self.leer_carga_academica_bd()
+            anio = self.anio_activo_institucional()
+            datos = self.leer_carga_academica_bd(anio)
 
         except Exception as error:
 
@@ -2873,7 +2890,7 @@ class SistemaEscuelaConsola:
                 self.area,
                 text=(
                     "Todavía no se ha importado "
-                    "la carga académica del periodo 2027."
+                    f"la carga académica del periodo {anio}."
                 ),
                 font=("Arial", 15)
             ).pack(pady=30)
@@ -10928,7 +10945,7 @@ class SistemaEscuelaConsola:
 
         ctk = self.ctk
 
-        anio = 2027
+        anio = self.anio_activo_institucional()
 
         self.encabezado_visual(
             "Reglas de asignaturas",
@@ -11679,7 +11696,7 @@ class SistemaEscuelaConsola:
 
         ctk = self.ctk
 
-        anio = 2027
+        anio = self.anio_activo_institucional()
 
         self.encabezado_visual(
             "Disponibilidad docente",
@@ -12353,7 +12370,7 @@ class SistemaEscuelaConsola:
 
         ctk = self.ctk
 
-        anio = 2027
+        anio = self.anio_activo_institucional()
 
         self.encabezado_visual(
             "Contratación docente",
@@ -13116,7 +13133,7 @@ class SistemaEscuelaConsola:
             return
 
         ctk = self.ctk
-        anio = 2027
+        anio = self.anio_activo_institucional()
 
         self.encabezado_visual(
             "Módulos básicos dobles",
@@ -14308,7 +14325,7 @@ class SistemaEscuelaConsola:
     def listar_jornadas(self):
 
         # Mismo periodo que leer_carga_academica_bd().
-        anio = 2027
+        anio = self.anio_activo_institucional()
 
         conexion = self.conexion_academica()
 
@@ -14617,6 +14634,16 @@ class SistemaEscuelaConsola:
             "PDF, EXCEL Y ARCHIVOS JSON",
 
             [
+                *(
+                    [
+                        (
+                            "Configuración institucional",
+                            self.configuracion_institucional_visual
+                        )
+                    ]
+                    if self.sesion_rbac()["rol"] == "ADMINISTRADOR"
+                    else []
+                ),
                 (
                     "Exportar PDF de horarios oficiales",
                     self.exportar_pdf_oficial_visual
@@ -15786,7 +15813,7 @@ class SistemaEscuelaConsola:
                 "DOCENTE"
             )
 
-        if accion in ("ADMINISTRAR_USUARIOS", "CONSULTAR_AUDITORIA"):
+        if accion in ("ADMINISTRAR_USUARIOS", "CONSULTAR_AUDITORIA", "CONFIGURAR_INSTITUCION"):
 
             return rol == "ADMINISTRADOR"
 
@@ -16795,7 +16822,8 @@ class SistemaEscuelaConsola:
         v,
         tipo,
         objetivo,
-        logo=None
+        logo=None,
+        configuracion=None
     ):
 
         from io import BytesIO
@@ -16816,6 +16844,20 @@ class SistemaEscuelaConsola:
             v, tipo, objetivo
         )
 
+        from reportlab.lib.utils import ImageReader
+
+        cfg = (
+            configuracion
+            if configuracion is not None
+            else self.leer_configuracion_institucional()
+        )
+
+        logo = (
+            ImageReader(BytesIO(cfg["logo_png"]))
+            if cfg["logo_png"]
+            else None
+        )
+
         salida = BytesIO()
 
         ancho, alto = landscape(letter)
@@ -16832,7 +16874,7 @@ class SistemaEscuelaConsola:
             topMargin=66,
             bottomMargin=76,
             title=f"AsignaDoc - Horarios oficiales {v['anio']}",
-            author="Instituto Técnico Primero de Mayo"
+            author=cfg["nombre"]
         )
 
         azul = colors.HexColor("#15334C")
@@ -16890,7 +16932,7 @@ class SistemaEscuelaConsola:
             if logo:
 
                 c.drawImage(
-                    str(logo),
+                    logo,
                     30,
                     alto-44,
                     width=37,
@@ -16904,12 +16946,21 @@ class SistemaEscuelaConsola:
 
             c.setFillColor(colors.white)
 
-            c.setFont("Helvetica-Bold", 13)
+            nombre = cfg["nombre"].upper()
+
+            medida = c.stringWidth(
+                nombre, "Helvetica-Bold", 13
+            )
+
+            c.setFont(
+                "Helvetica-Bold",
+                min(13, 13*(ancho-x-30)/max(1, medida))
+            )
 
             c.drawString(
                 x,
                 alto-21,
-                "INSTITUTO TÉCNICO PRIMERO DE MAYO"
+                nombre
             )
 
             c.setFont("Helvetica", 9)
@@ -16925,10 +16976,25 @@ class SistemaEscuelaConsola:
             c.setFillColor(azul)
             c.setFont("Helvetica", 8)
 
-            for x, cargo in (
-                (100, "Dirección"),
-                (ancho-280, "Secretaría")
+            for x, cargo, firma in (
+                (100, "Dirección", cfg["firma_direccion"]),
+                (ancho-280, "Secretaría", cfg["firma_secretaria"])
             ):
+
+                medida = c.stringWidth(
+                    firma, "Helvetica", 8
+                )
+
+                c.setFont(
+                    "Helvetica",
+                    min(8, 8*180/max(1, medida))
+                )
+
+                c.drawCentredString(
+                    x+90, 43, firma
+                )
+
+                c.setFont("Helvetica", 8)
 
                 c.line(x, 35, x+180, 35)
 
@@ -16938,11 +17004,24 @@ class SistemaEscuelaConsola:
 
             c.setFillColor(gris)
 
-            c.drawString(
-                30,
-                8,
-                f"Generado: {fecha} (Honduras)"
+            pie_texto = (
+                f"Generado: {fecha} · "
+                f"{cfg['ciudad']}, {cfg['pais']} "
+                "(hora de Honduras)"
             )
+
+            medida = c.stringWidth(
+                pie_texto, "Helvetica", 8
+            )
+
+            c.setFont(
+                "Helvetica",
+                min(8, 8*(ancho-130)/max(1, medida))
+            )
+
+            c.drawString(30, 8, pie_texto)
+
+            c.setFont("Helvetica", 8)
 
             c.drawRightString(
                 ancho-30,
@@ -17275,16 +17354,8 @@ class SistemaEscuelaConsola:
 
         if formato == "PDF":
 
-            logo = os.environ.get("ASIGNADOC_LOGO") or None
-
-            if logo and not Path(logo).is_file():
-
-                raise ValueError(
-                    "No se encontró el logo institucional configurado."
-                )
-
             datos = self.construir_pdf_oficial(
-                v, tipo, objetivo, logo
+                v, tipo, objetivo
             )
 
             extension = ".pdf"
@@ -17752,6 +17823,7 @@ class SistemaEscuelaConsola:
             v, tipo, objetivo
         )
 
+        cfg = self.leer_configuracion_institucional()
         libro = Workbook()
 
         resumen = libro.active
@@ -17760,7 +17832,7 @@ class SistemaEscuelaConsola:
         detalle = libro.create_sheet("Detalle")
 
         libro.properties.creator = (
-            "Instituto Técnico Primero de Mayo"
+            cfg["nombre"]
         )
 
         libro.properties.title = (
@@ -17899,11 +17971,11 @@ class SistemaEscuelaConsola:
             ws.print_options.horizontalCentered = True
 
             ws.oddFooter.left.text = (
-                "Dirección: __________________"
+                "Dirección: " + (cfg["firma_direccion"][:42].replace("&", "&&") or "__________________")
             )
 
             ws.oddFooter.right.text = (
-                "Secretaría: __________________"
+                "Secretaría: " + (cfg["firma_secretaria"][:42].replace("&", "&&") or "__________________")
             )
 
             ws.oddFooter.center.text = (
@@ -17952,7 +18024,7 @@ class SistemaEscuelaConsola:
         banda(
             resumen,
             1,
-            "INSTITUTO TÉCNICO PRIMERO DE MAYO",
+            cfg["nombre"].upper(),
             5
         )
 
@@ -17967,7 +18039,7 @@ class SistemaEscuelaConsola:
         banda(
             resumen,
             3,
-            "Generado: " + fecha + " (Honduras)",
+            f"Generado: {fecha} · {cfg['ciudad']}, {cfg['pais']} (hora de Honduras)",
             5,
             verde
         )
@@ -18131,7 +18203,7 @@ class SistemaEscuelaConsola:
             banda(
                 hoja,
                 1,
-                "INSTITUTO TÉCNICO PRIMERO DE MAYO",
+                cfg["nombre"].upper(),
                 columnas
             )
 
@@ -19132,15 +19204,7 @@ class SistemaEscuelaConsola:
                 "No se puede emitir esta publicación."
             )
 
-        logo = os.environ.get(
-            "ASIGNADOC_LOGO"
-        ) or None
-
-        if logo and not Path(logo).is_file():
-
-            raise ValueError(
-                "No se encontró el logo configurado."
-            )
+        cfg_institucion = self.leer_configuracion_institucional()
 
         # El PDF contiene únicamente el horario del docente.
 
@@ -19148,7 +19212,7 @@ class SistemaEscuelaConsola:
             v,
             "DOCENTE",
             did,
-            logo
+            configuracion=cfg_institucion
         )
 
         correo = self.correo_notificacion_valido(
@@ -19181,7 +19245,7 @@ class SistemaEscuelaConsola:
             "Estimado/a docente:\n\n"
 
             "Adjuntamos su horario oficial publicado por el "
-            "Instituto Técnico Primero de Mayo.\n\n"
+            f"{cfg_institucion['nombre']}.\n\n"
 
             f"Año lectivo: {v['anio']}\n"
             f"Versión: {v['version']}\n\n"
@@ -19812,6 +19876,465 @@ class SistemaEscuelaConsola:
         w.grab_set()
 
         self.ventana.wait_window(w)
+
+
+    def anio_activo_institucional(self, cur=None, esperado=None):
+
+        if cur is None:
+
+            with self.repo.transaccion(escritura=False):
+
+                with self.conexion_academica().cursor() as cursor:
+
+                    return self.anio_activo_institucional(
+                        cursor, esperado
+                    )
+
+        self.sesion_rbac_cursor(cur)
+
+        cur.execute("""
+            SELECT anio
+            FROM periodos_academicos
+            WHERE estado = 'ACTIVO'
+        """)
+
+        filas = cur.fetchall()
+
+        if len(filas) != 1:
+
+            raise ValueError(
+                "Debe existir exactamente un periodo académico activo."
+            )
+
+        anio = int(filas[0][0])
+
+        if esperado is not None and anio != esperado:
+
+            raise RuntimeError(
+                "Cambió el periodo activo. "
+                "Vuelva a seleccionar la operación."
+            )
+
+        return anio
+
+
+    def leer_configuracion_institucional(self):
+
+        with self.repo.transaccion(escritura=False):
+
+            with self.conexion_academica().cursor() as cur:
+
+                self.sesion_rbac_cursor(cur)
+
+                cur.execute("""
+                    SELECT nombre,
+                           ciudad,
+                           pais,
+                           firma_direccion,
+                           firma_secretaria,
+                           logo_png,
+                           revision
+                    FROM configuracion_institucional
+                    WHERE id = 1
+                """)
+
+                f = cur.fetchone()
+
+                if f is None:
+
+                    raise RuntimeError(
+                        "Falta inicializar la configuración institucional."
+                    )
+
+                logo = f[5]
+
+                if hasattr(logo, "read"):
+                    logo = logo.read()
+
+                return dict(
+                    nombre=f[0],
+                    ciudad=f[1],
+                    pais=f[2],
+                    firma_direccion=f[3] or "",
+                    firma_secretaria=f[4] or "",
+                    logo_png=bytes(logo) if logo is not None else None,
+                    revision=int(f[6])
+                )
+
+
+    def normalizar_logo_institucional(self, contenido):
+
+        from io import BytesIO
+        from PIL import Image
+
+        if contenido is None:
+            return None
+
+        if (
+            not isinstance(contenido, bytes)
+            or not 0 < len(contenido) <= 2_000_000
+        ):
+
+            raise ValueError(
+                "El logo debe tener un máximo de 2 MB."
+            )
+
+        with Image.open(BytesIO(contenido)) as im:
+
+            if (
+                im.format not in ("PNG", "JPEG")
+                or im.width * im.height > 4_000_000
+            ):
+
+                raise ValueError(
+                    "Utilice PNG o JPEG de hasta "
+                    "4 millones de píxeles."
+                )
+
+            im.load()
+
+            imagen = im.convert("RGBA")
+
+            imagen.thumbnail(
+                (512, 512),
+                Image.Resampling.LANCZOS
+            )
+
+            imagen.info.clear()
+
+            salida = BytesIO()
+
+            imagen.save(
+                salida,
+                format="PNG"
+            )
+
+            return salida.getvalue()
+
+
+    def guardar_configuracion_institucional(
+        self, datos, revision
+    ):
+
+        import oracledb
+
+        limpiar = {}
+
+        for campo, limite in (
+            ("nombre", 120),
+            ("ciudad", 80),
+            ("pais", 80),
+            ("firma_direccion", 120),
+            ("firma_secretaria", 120)
+        ):
+
+            valor = " ".join(
+                str(datos.get(campo) or "").split()
+            )
+
+            if (
+                len(valor) > limite
+                or any(ord(c) < 32 for c in valor)
+            ):
+
+                raise ValueError(
+                    f"Valor inválido para {campo}."
+                )
+
+            if campo in ("nombre", "ciudad", "pais") and not valor:
+
+                raise ValueError(
+                    f"El campo {campo} es obligatorio."
+                )
+
+            limpiar[campo] = valor or None
+
+        logo = self.normalizar_logo_institucional(
+            datos.get("logo_png")
+        )
+
+        with self.transaccion_sensible(
+            "CONFIGURAR_INSTITUCION"
+        ):
+
+            with self.conexion_academica().cursor() as cur:
+
+                p = self.sesion_rbac_cursor(
+                    cur,
+                    bloquear=True
+                )
+
+                if not self.permiso_rbac(
+                    p,
+                    "CONFIGURAR_INSTITUCION"
+                ):
+
+                    raise PermissionError(
+                        "Solo el administrador puede guardar "
+                        "esta configuración."
+                    )
+
+                cur.setinputsizes(
+                    logo=oracledb.DB_TYPE_BLOB
+                )
+
+                cur.execute("""
+                    UPDATE configuracion_institucional
+                    SET nombre = :nombre,
+                        ciudad = :ciudad,
+                        pais = :pais,
+                        firma_direccion = :firma_direccion,
+                        firma_secretaria = :firma_secretaria,
+                        logo_png = :logo,
+                        revision = revision + 1,
+                        fecha_actualizacion = SYSTIMESTAMP,
+                        actor_id = :actor
+                    WHERE id = 1
+                    AND revision = :revision
+                """,
+                    **limpiar,
+                    logo=logo,
+                    actor=p["id"],
+                    revision=revision
+                )
+
+                if cur.rowcount != 1:
+
+                    raise RuntimeError(
+                        "La configuración cambió. "
+                        "Cierre y vuelva a abrir el formulario."
+                    )
+
+                self.registrar_auditoria_seguridad(
+                    cur,
+                    "ACADEMICA",
+                    "CONFIGURAR_INSTITUCION",
+                    "OK",
+                    actor=p["id"],
+                    objetivo=1
+                )
+
+
+    def configuracion_institucional_visual(self):
+
+        from tkinter import filedialog
+        from pathlib import Path
+
+        if not hasattr(self, "ventana"):
+
+            print(
+                "Abra la interfaz gráfica para editar "
+                "la configuración."
+            )
+
+            return
+
+        try:
+
+            if not self.permiso_rbac(
+                self.sesion_rbac(),
+                "CONFIGURAR_INSTITUCION"
+            ):
+
+                raise PermissionError(
+                    "Acceso exclusivo del administrador."
+                )
+
+            cfg = self.leer_configuracion_institucional()
+            anio = self.anio_activo_institucional()
+
+        except Exception as error:
+
+            self.messagebox.showerror(
+                "Configuración",
+                str(error),
+                parent=self.ventana
+            )
+
+            return
+
+        ctk = self.ctk
+
+        dialogo = ctk.CTkToplevel(self.ventana)
+
+        dialogo.title("Configuración institucional")
+        dialogo.geometry("620x650")
+        dialogo.transient(self.ventana)
+
+        cuerpo = ctk.CTkScrollableFrame(dialogo)
+
+        cuerpo.pack(
+            fill="both",
+            expand=True,
+            padx=16,
+            pady=16
+        )
+
+        ctk.CTkLabel(
+            cuerpo,
+            text=f"Periodo activo: {anio}",
+            font=("Arial", 21, "bold")
+        ).pack(anchor="w", pady=8)
+
+        campos = {}
+
+        for campo, titulo in (
+            ("nombre", "Nombre de la institución"),
+            ("ciudad", "Ciudad"),
+            ("pais", "País"),
+            ("firma_direccion", "Autoridad de Dirección"),
+            ("firma_secretaria", "Autoridad de Secretaría")
+        ):
+
+            ctk.CTkLabel(
+                cuerpo,
+                text=titulo
+            ).pack(anchor="w", pady=(8, 2))
+
+            entrada = ctk.CTkEntry(
+                cuerpo,
+                height=36
+            )
+
+            entrada.insert(0, cfg[campo])
+            entrada.pack(fill="x")
+
+            campos[campo] = entrada
+
+        estado_logo = ctk.CTkLabel(
+            cuerpo,
+            text=(
+                "Logo registrado"
+                if cfg["logo_png"]
+                else "Sin logo"
+            )
+        )
+
+        estado_logo.pack(
+            anchor="w",
+            pady=10
+        )
+
+        def elegir_logo():
+
+            ruta = filedialog.askopenfilename(
+                parent=dialogo,
+                title="Seleccionar logo",
+                filetypes=[
+                    ("Imágenes", "*.png *.jpg *.jpeg")
+                ]
+            )
+
+            if not ruta:
+                return
+
+            try:
+
+                with Path(ruta).open("rb") as f:
+
+                    cfg["logo_png"] = (
+                        self.normalizar_logo_institucional(
+                            f.read(2_000_001)
+                        )
+                    )
+
+                estado_logo.configure(
+                    text="Nuevo logo seleccionado"
+                )
+
+            except Exception as error:
+
+                self.messagebox.showerror(
+                    "Logo",
+                    str(error),
+                    parent=dialogo
+                )
+
+        def quitar_logo():
+
+            cfg["logo_png"] = None
+
+            estado_logo.configure(
+                text="Sin logo"
+            )
+
+        def guardar():
+
+            if not self.messagebox.askyesno(
+                "Confirmar",
+                "¿Guardar configuración institucional?",
+                parent=dialogo
+            ):
+
+                return
+
+            try:
+
+                datos = {
+                    k: v.get()
+                    for k, v in campos.items()
+                }
+
+                datos["logo_png"] = cfg["logo_png"]
+
+                self.guardar_configuracion_institucional(
+                    datos,
+                    cfg["revision"]
+                )
+
+            except Exception as error:
+
+                self.messagebox.showerror(
+                    "Configuración",
+                    str(error),
+                    parent=dialogo
+                )
+
+                return
+
+            if hasattr(self, "etiqueta_institucion"):
+
+                self.etiqueta_institucion.configure(
+                    text=" ".join(datos["nombre"].split())
+                )
+
+            self.messagebox.showinfo(
+                "Configuración",
+                "Cambios guardados en Oracle.",
+                parent=dialogo
+            )
+
+            dialogo.destroy()
+
+        ctk.CTkButton(
+            cuerpo,
+            text="Seleccionar logo",
+            command=elegir_logo
+        ).pack(fill="x", pady=4)
+
+        ctk.CTkButton(
+            cuerpo,
+            text="Quitar logo",
+            command=quitar_logo
+        ).pack(fill="x", pady=4)
+
+        ctk.CTkButton(
+            cuerpo,
+            text="Guardar cambios",
+            command=guardar,
+            fg_color=self.colores["verde"]
+        ).pack(fill="x", pady=(16, 4))
+
+        ctk.CTkButton(
+            cuerpo,
+            text="Cancelar",
+            command=dialogo.destroy
+        ).pack(fill="x", pady=4)
+
+        dialogo.wait_visibility()
+        dialogo.grab_set()
+
+        self.ventana.wait_window(dialogo)
 
 
 # ============================================================
