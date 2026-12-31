@@ -917,6 +917,7 @@ class SistemaEscuelaConsola:
         ):
 
             self.verificar_hash_clave(clave, None)
+            self.auditoria_independiente("ACCESO", "LOGIN", "DENEGADO")
             return None
 
         conexion = self.conexion_academica()
@@ -953,6 +954,7 @@ class SistemaEscuelaConsola:
                 if fila is None:
 
                     self.verificar_hash_clave(clave, None)
+                    self.registrar_auditoria_seguridad(cur, "ACCESO", "LOGIN", "DENEGADO")
                     return None
 
                 (
@@ -968,6 +970,11 @@ class SistemaEscuelaConsola:
                 if estado != "ACTIVO" or bloqueado:
 
                     self.verificar_hash_clave(clave, None)
+
+                    self.registrar_auditoria_seguridad(
+                        cur, "ACCESO", "CUENTA_NO_HABILITADA",
+                        "DENEGADO", objetivo=i
+                    )
                     return None
 
                 if not self.verificar_hash_clave(
@@ -989,6 +996,10 @@ class SistemaEscuelaConsola:
                         WHERE id = :i
                     """, f=fallos, i=i)
 
+                    self.registrar_auditoria_seguridad(
+                        cur, "ACCESO", "LOGIN", "DENEGADO",
+                        objetivo=i
+                    )
                     return None
 
                 cur.execute("""
@@ -998,6 +1009,11 @@ class SistemaEscuelaConsola:
                         ultimo_acceso = SYSTIMESTAMP
                     WHERE id = :i
                 """, i=i)
+
+                self.registrar_auditoria_seguridad(
+                    cur, "ACCESO", "CREDENCIAL_VERIFICADA",
+                    "OK", actor=i, objetivo=i
+                )
 
         # No conservar la contraseña o su hash en la sesión.
 
@@ -1030,7 +1046,23 @@ class SistemaEscuelaConsola:
         self._sesion_usuario = dict(principal)
 
         try:
-            self._sesion_usuario = self.sesion_rbac()
+            conexion = self.conexion_academica()
+
+            with self.repo.transaccion(escritura=True):
+
+                with conexion.cursor() as cur:
+
+                    p = self.sesion_rbac_cursor(
+                        cur, bloquear=True
+                    )
+
+                    self.registrar_auditoria_seguridad(
+                        cur, "ACCESO", "SESION_HABILITADA",
+                        "OK", actor=p["id"], objetivo=p["id"]
+                    )
+
+            self._sesion_usuario = p
+
             return True
 
         except Exception:
@@ -1413,6 +1445,10 @@ class SistemaEscuelaConsola:
 
             opciones.append(
                 ("Usuarios institucionales", self.gestion_usuarios_visual)
+            )
+
+            opciones.append(
+                ("Auditoría institucional", self.auditoria_seguridad_visual)
             )
 
         for texto, accion in opciones:
@@ -2408,7 +2444,7 @@ class SistemaEscuelaConsola:
 
         conexion = self.conexion_academica()
 
-        with self.repo.transaccion():
+        with self.transaccion_academica_auditada("IMPORTAR_CARGA") as evento:
 
             with conexion.cursor() as cursor:
 
@@ -2656,6 +2692,9 @@ class SistemaEscuelaConsola:
                     """,
                     id=importacion_id
                 )
+
+            evento["objetivo"] = importacion_id
+            evento["periodo"] = periodo_id
 
         return len(datos)
 
@@ -5143,7 +5182,7 @@ class SistemaEscuelaConsola:
         # 6. GUARDADO TRANSACCIONAL EN ORACLE
         # =========================================
 
-        with self.repo.transaccion(escritura=True):
+        with self.transaccion_academica_auditada("GUARDAR_VERSION", periodo=entrada["periodo_id"]) as evento:
 
             with conexion.cursor() as cur:
 
@@ -5410,6 +5449,11 @@ class SistemaEscuelaConsola:
                             :e
                         )
                     """, recursos)
+
+            evento["objetivo"] = identificador
+
+            if existente:
+                evento["resultado"] = "SIN_CAMBIO"
 
         res.update(
             almacenado_id=identificador,
@@ -6065,9 +6109,11 @@ class SistemaEscuelaConsola:
 
         conexion = self.conexion_academica()
 
-        with self.repo.transaccion(escritura=True):
+        with self.transaccion_sensible("TRANSICION_HORARIO"):
 
             with conexion.cursor() as cur:
+
+                self.comprobar_publicacion_autorizada(cur, actor, permiso)
 
                 # Bloquear el periodo académico.
 
@@ -6084,7 +6130,6 @@ class SistemaEscuelaConsola:
                         "Periodo académico no activo."
                     )
 
-                self.comprobar_publicacion_autorizada(cur, actor, permiso)
                 v = self.leer_version_publicacion(
                     cur,
                     identificador,
@@ -10755,9 +10800,29 @@ class SistemaEscuelaConsola:
 
             return
 
+        with self.transaccion_academica_auditada("LOTE_LEGADO") as evento:
+            evento["resultado"] = "INICIADO"
+
         resultado = self.servicio.guardar_lote(
             self.borrador
         )
+
+        try:
+
+            self.auditoria_independiente(
+                "ACADEMICA",
+                "RESULTADO_LOTE_LEGADO",
+                "OK" if resultado.aceptado else "RECHAZADO",
+                actor=evento["actor"],
+                objetivo=resultado.auditoria_id
+            )
+
+        except Exception:
+
+            print(
+                "Aviso: no se registró el evento complementario. "
+                "Consulte el historial del lote."
+            )
 
         if resultado.aceptado:
 
@@ -10799,9 +10864,12 @@ class SistemaEscuelaConsola:
         ):
             return
 
-        with self.repo.transaccion():
+        with self.transaccion_academica_auditada("CATALOGO") as evento:
 
             clave = operacion(*args)
+
+            if type(clave) is int:
+                evento["objetivo"] = clave
 
         print(
             "Registro guardado."
@@ -11452,7 +11520,7 @@ class SistemaEscuelaConsola:
 
             try:
 
-                with self.repo.transaccion(escritura=True):
+                with self.transaccion_academica_auditada("REGLA_ASIGNATURA", objetivo=m, periodo=periodo) as evento:
 
                     with conexion.cursor() as cur:
 
@@ -12068,7 +12136,7 @@ class SistemaEscuelaConsola:
 
             try:
 
-                with self.repo.transaccion(escritura=True):
+                with self.transaccion_academica_auditada("DISPONIBILIDAD", objetivo=docente, periodo=periodo) as evento:
 
                     with conexion.cursor() as cur:
 
@@ -12667,7 +12735,7 @@ class SistemaEscuelaConsola:
 
             try:
 
-                with self.repo.transaccion(escritura=True):
+                with self.transaccion_academica_auditada("CONTRATO_DOCENTE", objetivo=did, periodo=periodo_id) as evento:
 
                     with conexion.cursor() as cur:
 
@@ -13589,7 +13657,7 @@ class SistemaEscuelaConsola:
             )
 
             try:
-                with self.repo.transaccion(escritura=True):
+                with self.transaccion_academica_auditada("MODULO_DOBLE", objetivo=gid, periodo=periodo) as evento:
                     with conexion.cursor() as cur:
                         cur.execute("""
                             SELECT id
@@ -13862,7 +13930,7 @@ class SistemaEscuelaConsola:
                 return
 
             try:
-                with self.repo.transaccion(escritura=True):
+                with self.transaccion_academica_auditada("CREAR_TIPO_ESPACIO") as evento:
                     with conexion.cursor() as cur:
 
                         cur.execute(
@@ -14070,7 +14138,7 @@ class SistemaEscuelaConsola:
 
             try:
 
-                with self.repo.transaccion(escritura=True):
+                with self.transaccion_academica_auditada("GUARDAR_ESPACIO", objetivo=(r[0] if r is not None else None)) as evento:
 
                     with conexion.cursor() as cur:
 
@@ -14660,9 +14728,9 @@ class SistemaEscuelaConsola:
     # 4.1 B - ADMINISTRACION DE USUARIOS
     # ============================================================
 
-    def comprobar_admin_usuarios(self, cur):
+    def comprobar_admin_usuarios(self, cur, bloquear=False):
 
-        p = self.sesion_rbac_cursor(cur)
+        p = self.sesion_rbac_cursor(cur, bloquear=bloquear)
 
         if not self.permiso_rbac(p, "ADMINISTRAR_USUARIOS"):
 
@@ -14791,7 +14859,7 @@ class SistemaEscuelaConsola:
 
         conexion = self.conexion_academica()
 
-        with self.repo.transaccion(escritura=True):
+        with self.transaccion_sensible("GUARDAR_USUARIO"):
 
             with conexion.cursor() as cur:
 
@@ -14802,7 +14870,7 @@ class SistemaEscuelaConsola:
                     IN SHARE ROW EXCLUSIVE MODE NOWAIT
                 """)
 
-                actor = self.comprobar_admin_usuarios(cur)
+                actor = self.comprobar_admin_usuarios(cur, bloquear=True)
 
                 if docente is not None:
 
@@ -14960,7 +15028,7 @@ class SistemaEscuelaConsola:
 
         conexion = self.conexion_academica()
 
-        with self.repo.transaccion(escritura=True):
+        with self.transaccion_sensible("RESTABLECER_USUARIO"):
 
             with conexion.cursor() as cur:
 
@@ -14969,7 +15037,7 @@ class SistemaEscuelaConsola:
                     IN SHARE ROW EXCLUSIVE MODE NOWAIT
                 """)
 
-                actor = self.comprobar_admin_usuarios(cur)
+                actor = self.comprobar_admin_usuarios(cur, bloquear=True)
 
                 cur.execute("""
                     SELECT id
@@ -15029,7 +15097,7 @@ class SistemaEscuelaConsola:
 
         conexion = self.conexion_academica()
 
-        with self.repo.transaccion(escritura=True):
+        with self.transaccion_sensible("CAMBIO_CLAVE"):
 
             with conexion.cursor() as cur:
 
@@ -15054,6 +15122,9 @@ class SistemaEscuelaConsola:
                     not fila
                     or fila[4] != "ACTIVO"
                     or fila[5]
+                    or fila[0] != principal.get("usuario")
+                    or fila[2] != principal.get("rol")
+                    or fila[6] != principal.get("version_sesion")
                     or not self.verificar_hash_clave(antigua, fila[3])
                 ):
                     raise PermissionError(
@@ -15193,12 +15264,17 @@ class SistemaEscuelaConsola:
 
         try:
 
+            self.sesion_rbac()
             principal = self.autenticar_usuario(
                 sesion["usuario"],
                 antigua
             )
 
-            if not principal or principal["id"] != sesion["id"]:
+            if (
+                not principal
+                or principal["id"] != sesion["id"]
+                or principal["version_sesion"] != sesion["version_sesion"]
+            ):
 
                 self.messagebox.showwarning(
                     "Contraseña",
@@ -15698,7 +15774,7 @@ class SistemaEscuelaConsola:
                 "DOCENTE"
             )
 
-        if accion == "ADMINISTRAR_USUARIOS":
+        if accion in ("ADMINISTRAR_USUARIOS", "CONSULTAR_AUDITORIA"):
 
             return rol == "ADMINISTRADOR"
 
@@ -15720,13 +15796,19 @@ class SistemaEscuelaConsola:
 
     def autorizar_accion_horario(self, accion):
 
-        p = self.sesion_rbac()
+        try:
 
-        return (
-            int(p["id"])
-            if self.permiso_rbac(p, accion)
-            else None
-        )
+            p = self.sesion_rbac()
+
+            if self.permiso_rbac(p, accion):
+                return int(p["id"])
+
+        except PermissionError:
+            pass
+
+        self.auditar_denegacion("ACCION_HORARIO")
+
+        return None
 
 
     def comprobar_publicacion_autorizada(
@@ -15765,6 +15847,9 @@ class SistemaEscuelaConsola:
             return True
 
         except Exception as error:
+
+            if isinstance(error, PermissionError):
+                self.auditar_denegacion("GESTION_ACADEMICA")
 
             if hasattr(self, "ventana"):
 
@@ -16211,6 +16296,336 @@ class SistemaEscuelaConsola:
         finally:
 
             self._sesion_usuario = None
+
+
+
+    # ============================================================
+    # 4.2 B - AUDITORIA Y REVALIDACION DE PERMISOS
+    # ============================================================
+
+    def registrar_auditoria_seguridad(
+        self,
+        cur,
+        modulo,
+        accion,
+        resultado,
+        actor=None,
+        objetivo=None,
+        periodo=None
+    ):
+
+        # Registrar únicamente información operativa.
+        # Nunca contraseñas, hashes ni credenciales.
+
+        cur.execute("""
+            INSERT INTO auditoria_seguridad (
+                modulo,
+                accion,
+                resultado,
+                actor_id,
+                objetivo_id,
+                periodo_id,
+                fecha_evento
+            )
+            VALUES (
+                :m, :a, :r, :u, :o, :p, SYSTIMESTAMP
+            )
+        """,
+            m=modulo,
+            a=accion,
+            r=resultado,
+            u=actor,
+            o=objetivo,
+            p=periodo
+        )
+
+
+    def auditoria_independiente(
+        self,
+        modulo,
+        accion,
+        resultado,
+        actor=None,
+        objetivo=None,
+        periodo=None
+    ):
+
+        # Utilizar fuera de una transacción existente.
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                self.registrar_auditoria_seguridad(
+                    cur,
+                    modulo,
+                    accion,
+                    resultado,
+                    actor,
+                    objetivo,
+                    periodo
+                )
+
+
+    def auditar_denegacion(self, accion):
+
+        s = getattr(
+            self, "_sesion_usuario", None
+        ) or {}
+
+        try:
+
+            self.auditoria_independiente(
+                "ACCESO",
+                accion,
+                "DENEGADO",
+                objetivo=s.get("id")
+            )
+
+        except Exception:
+
+            # La falta de auditoría nunca concede permiso.
+
+            print(
+                "Aviso: no se pudo registrar el acceso denegado.",
+                file=sys.stderr
+            )
+
+
+    def transaccion_sensible(self, accion):
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def ejecutar():
+
+            try:
+
+                with self.repo.transaccion(escritura=True):
+
+                    yield
+
+            except PermissionError:
+
+                self.auditar_denegacion(accion)
+
+                raise
+
+        return ejecutar()
+
+
+    def transaccion_academica_auditada(
+        self,
+        accion,
+        objetivo=None,
+        periodo=None
+    ):
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def ejecutar():
+
+            conexion = self.conexion_academica()
+
+            try:
+
+                with self.repo.transaccion(escritura=True):
+
+                    with conexion.cursor() as cur:
+
+                        p = self.sesion_rbac_cursor(
+                            cur,
+                            bloquear=True
+                        )
+
+                        if not self.permiso_rbac(
+                            p,
+                            "GESTION_ACADEMICA"
+                        ):
+
+                            raise PermissionError(
+                                "Operación académica no autorizada."
+                            )
+
+                        evento = dict(
+                            actor=p["id"],
+                            objetivo=objetivo,
+                            periodo=periodo,
+                            resultado="OK"
+                        )
+
+                        yield evento
+
+                        self.registrar_auditoria_seguridad(
+                            cur,
+                            "ACADEMICA",
+                            accion,
+                            evento["resultado"],
+                            p["id"],
+                            evento["objetivo"],
+                            evento["periodo"]
+                        )
+
+            except PermissionError:
+
+                # La operación ya fue revertida antes de registrar
+                # la denegación en otra transacción.
+
+                self.auditar_denegacion(accion)
+
+                raise
+
+        return ejecutar()
+
+
+    # ============================================================
+    # 7. CONSULTA UNIFICADA DE AUDITORIA
+    # ============================================================
+
+    def listar_auditoria_seguridad(self):
+
+        conexion = self.conexion_academica()
+
+        try:
+
+            with self.repo.transaccion(escritura=False):
+
+                with conexion.cursor() as cur:
+
+                    p = self.sesion_rbac_cursor(cur)
+
+                    if not self.permiso_rbac(
+                        p,
+                        "CONSULTAR_AUDITORIA"
+                    ):
+
+                        raise PermissionError(
+                            "Consulta exclusiva del administrador."
+                        )
+
+                    # Conservar los historiales ya diseñados.
+
+                    cur.execute("""
+                        SELECT
+                            fecha,
+                            modulo,
+                            actor_id,
+                            objetivo_id,
+                            periodo_id,
+                            accion,
+                            resultado
+                        FROM (
+
+                            SELECT
+                                CAST(fecha_evento AS TIMESTAMP)
+                                    AS fecha,
+                                modulo,
+                                actor_id,
+                                objetivo_id,
+                                periodo_id,
+                                accion,
+                                resultado
+                            FROM auditoria_seguridad
+
+                            UNION ALL
+
+                            SELECT
+                                CAST(fecha_evento AS TIMESTAMP),
+                                'USUARIOS',
+                                actor_id,
+                                usuario_id,
+                                CAST(NULL AS NUMBER),
+                                accion,
+                                'OK'
+                            FROM usuarios_eventos
+
+                            UNION ALL
+
+                            SELECT
+                                CAST(fecha_evento AS TIMESTAMP),
+                                'HORARIOS',
+                                actor_id,
+                                horario_id,
+                                CAST(NULL AS NUMBER),
+                                estado_anterior || ' > ' || estado_nuevo,
+                                'OK'
+                            FROM horario_eventos
+
+                        )
+                        ORDER BY fecha DESC
+                        FETCH FIRST 300 ROWS ONLY
+                    """)
+
+                    return cur.fetchall()
+
+        except PermissionError:
+
+            self.auditar_denegacion(
+                "CONSULTAR_AUDITORIA"
+            )
+
+            raise
+
+
+    # ============================================================
+    # 8. PANEL VISUAL DE AUDITORIA
+    # ============================================================
+
+    def auditoria_seguridad_visual(self):
+
+        try:
+
+            filas = self.listar_auditoria_seguridad()
+
+        except Exception:
+
+            self.messagebox.showerror(
+                "Auditoría",
+                "Consulta no disponible. Verifique permisos "
+                "y migraciones de Oracle.",
+                parent=self.ventana
+            )
+
+            return
+
+        self.encabezado_visual(
+            "Auditoría institucional",
+            "Últimos 300 eventos de acceso, gestión académica, "
+            "usuarios y horarios."
+        )
+
+        self.ctk.CTkButton(
+            self.area,
+            text="Actualizar auditoría",
+            command=self.auditoria_seguridad_visual,
+            fg_color=self.colores["verde"]
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=10
+        )
+
+        self.tabla_visual(
+            (
+                "Fecha",
+                "Módulo",
+                "Actor ID",
+                "Objeto ID",
+                "Periodo ID",
+                "Acción",
+                "Resultado"
+            ),
+            [
+                tuple(
+                    "" if x is None else x
+                    for x in fila
+                )
+                for fila in filas
+            ]
+        )
 
 
 # ============================================================
