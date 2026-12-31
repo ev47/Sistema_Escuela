@@ -14622,6 +14622,10 @@ class SistemaEscuelaConsola:
                     self.exportar_pdf_oficial_visual
                 ),
                 (
+                    "Exportar Excel de horarios oficiales",
+                    self.exportar_excel_oficial_visual
+                ),
+                (
                     "Exportar horario guardado a Excel",
                     self.exportar_excel
                 ),
@@ -16302,6 +16306,14 @@ class SistemaEscuelaConsola:
 
         ctk.CTkButton(
             pie,
+            text="Exportar Excel oficial",
+            command=lambda: self.exportar_excel_oficial_visual(
+                mapa.get(seleccion.get())
+            )
+        ).pack(side="left", padx=5)
+
+        ctk.CTkButton(
+            pie,
             text="Cerrar sesión",
             command=self.ventana.destroy
         ).pack(side="right")
@@ -17226,11 +17238,23 @@ class SistemaEscuelaConsola:
     # ============================================================
 
     def guardar_pdf_oficial(
-        self,
-        identificador,
-        tipo,
-        objetivo,
-        destino
+        self, identificador, tipo, objetivo, destino
+    ):
+
+        return self.guardar_documento_oficial(
+            identificador, tipo, objetivo, destino, "PDF"
+        )
+
+    def guardar_excel_oficial(
+        self, identificador, tipo, objetivo, destino
+    ):
+
+        return self.guardar_documento_oficial(
+            identificador, tipo, objetivo, destino, "EXCEL"
+        )
+
+    def guardar_documento_oficial(
+        self, identificador, tipo, objetivo, destino, formato
     ):
 
         import os
@@ -17244,26 +17268,40 @@ class SistemaEscuelaConsola:
             identificador
         )
 
-        logo = os.environ.get(
-            "ASIGNADOC_LOGO"
-        ) or None
+        if formato == "PDF":
 
-        if logo and not Path(logo).is_file():
+            logo = os.environ.get("ASIGNADOC_LOGO") or None
 
-            raise ValueError(
-                "No se encontró el logo institucional configurado."
+            if logo and not Path(logo).is_file():
+
+                raise ValueError(
+                    "No se encontró el logo institucional configurado."
+                )
+
+            datos = self.construir_pdf_oficial(
+                v, tipo, objetivo, logo
             )
 
-        datos = self.construir_pdf_oficial(
-            v, tipo, objetivo, logo
-        )
+            extension = ".pdf"
+
+        elif formato == "EXCEL":
+
+            datos = self.construir_excel_oficial(
+                v, tipo, objetivo
+            )
+
+            extension = ".xlsx"
+
+        else:
+
+            raise ValueError("Formato no autorizado.")
 
         ruta = Path(destino)
 
-        if ruta.suffix.lower() != ".pdf":
+        if ruta.suffix.lower() != extension:
 
             raise ValueError(
-                "Seleccione un archivo con extensión .pdf."
+                "Extensión de archivo incorrecta."
             )
 
         conexion = self.conexion_academica()
@@ -17315,7 +17353,7 @@ class SistemaEscuelaConsola:
                 self.registrar_auditoria_seguridad(
                     cur,
                     "ACADEMICA",
-                    "AUTORIZAR_PDF_" + tipo,
+                    "AUTORIZAR_" + formato + "_" + tipo,
                     "OK",
                     actor=p["id"],
                     objetivo=identificador,
@@ -17354,23 +17392,56 @@ class SistemaEscuelaConsola:
     # ============================================================
 
     def exportar_pdf_oficial_visual(
-        self,
-        identificador=None
+        self, identificador=None
+    ):
+
+        return self.exportar_documento_oficial_visual(
+            identificador, "PDF"
+        )
+
+    def exportar_excel_oficial_visual(
+        self, identificador=None
+    ):
+
+        return self.exportar_documento_oficial_visual(
+            identificador, "EXCEL"
+        )
+
+    def exportar_documento_oficial_visual(
+        self, identificador=None, formato="PDF"
     ):
 
         from tkinter import filedialog, StringVar
 
+        if formato not in ("PDF", "EXCEL"):
+
+            raise ValueError("Formato no autorizado.")
+
+        extension = (
+            ".pdf" if formato == "PDF" else ".xlsx"
+        )
+
+        etiqueta_formato = (
+            "PDF" if formato == "PDF" else "Excel"
+        )
+
         if not hasattr(self, "ventana"):
 
             print(
-                "Use la interfaz gráfica para exportar un PDF oficial."
+                "Use la interfaz gráfica para exportar un horario oficial."
             )
 
             return
 
         try:
 
-            import reportlab
+            if formato == "PDF":
+
+                import reportlab
+
+            else:
+
+                import openpyxl
 
             p = self.sesion_rbac()
 
@@ -17379,7 +17450,7 @@ class SistemaEscuelaConsola:
             if not publicaciones:
 
                 self.messagebox.showinfo(
-                    "PDF",
+                    etiqueta_formato,
                     "Todavía no hay horarios oficiales publicados.",
                     parent=self.ventana
                 )
@@ -17389,8 +17460,8 @@ class SistemaEscuelaConsola:
         except ImportError:
 
             self.messagebox.showerror(
-                "PDF",
-                "Instale reportlab con pip.",
+                etiqueta_formato,
+                "Instale la dependencia de exportación correspondiente.",
                 parent=self.ventana
             )
 
@@ -17399,7 +17470,7 @@ class SistemaEscuelaConsola:
         except Exception:
 
             self.messagebox.showerror(
-                "PDF",
+                etiqueta_formato,
                 "No se pudo consultar Oracle o validar la sesión.",
                 parent=self.ventana
             )
@@ -17410,7 +17481,7 @@ class SistemaEscuelaConsola:
 
         w = ctk.CTkToplevel(self.ventana)
 
-        w.title("Exportar horario oficial en PDF")
+        w.title("Exportar horario oficial en " + etiqueta_formato)
         w.geometry("590x385")
         w.transient(self.ventana)
 
@@ -17581,9 +17652,11 @@ class SistemaEscuelaConsola:
 
             destino = filedialog.asksaveasfilename(
                 parent=w,
-                defaultextension=".pdf",
-                initialfile="horario_oficial.pdf",
-                filetypes=[("Documento PDF", "*.pdf")]
+                defaultextension=extension,
+                initialfile="horario_oficial" + extension,
+                filetypes=[
+                    (etiqueta_formato, "*" + extension)
+                ]
             )
 
             if not destino:
@@ -17592,15 +17665,16 @@ class SistemaEscuelaConsola:
 
             try:
 
-                self.guardar_pdf_oficial(
+                self.guardar_documento_oficial(
                     versiones[sv.get()],
                     modos[sm.get()],
                     opciones[so.get()],
-                    destino
+                    destino,
+                    formato
                 )
 
                 self.messagebox.showinfo(
-                    "PDF",
+                    etiqueta_formato,
                     "El horario oficial se guardó correctamente.",
                     parent=w
                 )
@@ -17610,7 +17684,7 @@ class SistemaEscuelaConsola:
             except Exception:
 
                 self.messagebox.showerror(
-                    "PDF",
+                    etiqueta_formato,
                     "No se pudo emitir el documento. Revise la "
                     "sesión, la publicación, la auditoría "
                     "y la ruta de destino.",
@@ -17619,7 +17693,7 @@ class SistemaEscuelaConsola:
 
         boton = ctk.CTkButton(
             w,
-            text="Guardar PDF",
+            text="Guardar " + etiqueta_formato,
             command=exportar,
             fg_color=self.colores["verde"]
         )
@@ -17634,6 +17708,786 @@ class SistemaEscuelaConsola:
         w.grab_set()
 
         self.ventana.wait_window(w)
+
+
+
+    # ============================================================
+    # 4.4 - EXCEL DE HORARIOS OFICIALES
+    # ============================================================
+
+    def construir_excel_oficial(
+        self,
+        v,
+        tipo,
+        objetivo
+    ):
+
+        import re
+
+        from io import BytesIO
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from textwrap import wrap
+
+        from openpyxl import Workbook
+
+        from openpyxl.styles import (
+            Font,
+            PatternFill,
+            Border,
+            Side,
+            Alignment
+        )
+
+        from openpyxl.utils import get_column_letter
+
+        # Reutilizar selección y seguridad del generador PDF.
+
+        paginas = self.paginas_pdf_oficial(
+            v, tipo, objetivo
+        )
+
+        libro = Workbook()
+
+        resumen = libro.active
+        resumen.title = "Resumen"
+
+        detalle = libro.create_sheet("Detalle")
+
+        libro.properties.creator = (
+            "Instituto Técnico Primero de Mayo"
+        )
+
+        libro.properties.title = (
+            f"Horario oficial {v['anio']} - v{v['version']}"
+        )
+
+        fecha = datetime.now(
+            ZoneInfo("America/Tegucigalpa")
+        ).strftime("%d/%m/%Y %H:%M")
+
+        azul = "15334C"
+        verde = "087F79"
+        gris = "DCE5E8"
+        claro = "F4F7F8"
+
+
+        # ========================================================
+        # UTILIDADES DE FORMATO Y SEGURIDAD
+        # ========================================================
+
+        def escribir(ws, r, c, valor):
+
+            if isinstance(valor, str):
+
+                valor = re.sub(
+                    r"[\x00-\x08\x0B\x0C\x0E-\x1F]",
+                    " ",
+                    valor
+                )
+
+            celda = ws.cell(r, c, valor)
+
+            if isinstance(valor, str):
+
+                # Impedir que un texto se convierta
+                # accidentalmente en una fórmula.
+
+                celda.data_type = "s"
+
+            return celda
+
+
+        def estilo(
+            c,
+            fondo=None,
+            negrita=False,
+            color=azul,
+            centro=False
+        ):
+
+            c.font = Font(
+                name="Calibri",
+                size=10,
+                bold=negrita,
+                color=color
+            )
+
+            c.alignment = Alignment(
+                horizontal="center" if centro else "left",
+                vertical="center",
+                wrap_text=True
+            )
+
+            if fondo:
+
+                c.fill = PatternFill(
+                    "solid",
+                    fgColor=fondo
+                )
+
+            linea = Side(
+                style="thin",
+                color=gris
+            )
+
+            c.border = Border(
+                left=linea,
+                right=linea,
+                top=linea,
+                bottom=linea
+            )
+
+
+        def banda(
+            ws,
+            r,
+            texto,
+            columnas,
+            fondo=azul
+        ):
+
+            ws.merge_cells(
+                start_row=r,
+                start_column=1,
+                end_row=r,
+                end_column=columnas
+            )
+
+            c = escribir(ws, r, 1, texto)
+
+            estilo(c, fondo, True, "FFFFFF")
+
+            ws.row_dimensions[r].height = 25
+
+
+        def encabezados(ws, r, titulos):
+
+            for col, nombre in enumerate(titulos, 1):
+
+                estilo(
+                    escribir(ws, r, col, nombre),
+                    verde,
+                    True,
+                    "FFFFFF",
+                    True
+                )
+
+            ws.row_dimensions[r].height = 30
+
+
+        def preparar(ws, columnas):
+
+            ws.sheet_view.showGridLines = False
+
+            ws.page_setup.orientation = "landscape"
+
+            ws.page_setup.paperSize = (
+                ws.PAPERSIZE_LETTER
+            )
+
+            ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+            ws.page_setup.fitToWidth = 1
+            ws.page_setup.fitToHeight = 0
+
+            ws.print_options.horizontalCentered = True
+
+            ws.oddFooter.left.text = (
+                "Dirección: __________________"
+            )
+
+            ws.oddFooter.right.text = (
+                "Secretaría: __________________"
+            )
+
+            ws.oddFooter.center.text = (
+                "Página &P de &N"
+            )
+
+            for i, ancho in enumerate(columnas, 1):
+
+                ws.column_dimensions[
+                    get_column_letter(i)
+                ].width = ancho
+
+
+        def hora(n):
+
+            return f"{int(n)//60:02d}:{int(n)%60:02d}"
+
+
+        def ocupadas(pagina):
+
+            resultado = {}
+
+            for f in pagina["filas"]:
+
+                for n in range(
+                    f["franja_inicio"],
+                    f["franja_inicio"] + f["duracion"]
+                ):
+
+                    resultado.setdefault(
+                        (f["dia"], n), []
+                    ).append(f)
+
+            return resultado
+
+
+        # ========================================================
+        # HOJA 1 - RESUMEN
+        # ========================================================
+
+        preparar(
+            resumen,
+            [10, 48, 19, 16, 34]
+        )
+
+        banda(
+            resumen,
+            1,
+            "INSTITUTO TÉCNICO PRIMERO DE MAYO",
+            5
+        )
+
+        banda(
+            resumen,
+            2,
+            f"AsignaDoc 2.0 · {v['anio']} "
+            f"· versión {v['version']} · PUBLICADO",
+            5
+        )
+
+        banda(
+            resumen,
+            3,
+            "Generado: " + fecha + " (Honduras)",
+            5,
+            verde
+        )
+
+        encabezados(
+            resumen,
+            4,
+            [
+                "No.",
+                "Docente / sección",
+                "Jornada",
+                "Horas clase",
+                "Hoja del horario"
+            ]
+        )
+
+        resumen.freeze_panes = "A5"
+
+
+        # ========================================================
+        # HOJA 2 - DETALLE FILTRABLE
+        # ========================================================
+
+        preparar(
+            detalle,
+            [15, 18, 32, 30, 43, 28, 15, 15, 13, 13]
+        )
+
+        banda(
+            detalle,
+            1,
+            "DETALLE DE ASIGNACIONES OFICIALES",
+            10
+        )
+
+        banda(
+            detalle,
+            2,
+            "Una fila por participación docente; "
+            "un módulo doble tiene dos registros.",
+            10,
+            verde
+        )
+
+        encabezados(
+            detalle,
+            3,
+            [
+                "Día",
+                "Jornada",
+                "Sección",
+                "Docente",
+                "Asignatura",
+                "Aula / taller",
+                "Franja inicial",
+                "Horas clase",
+                "Inicio",
+                "Fin"
+            ]
+        )
+
+        detalle.freeze_panes = "A4"
+
+        rd = 4
+
+
+        # ========================================================
+        # HOJAS DINAMICAS DE HORARIOS
+        # ========================================================
+
+        for indice, pagina in enumerate(paginas, 1):
+
+            j = pagina["jornada_id"]
+
+            franjas = sorted(
+
+                (n, ini, fin)
+
+                for (jj, n), (ini, fin, _)
+                in v["franjas"].items()
+
+                if jj == j
+
+            )
+
+            celdas = ocupadas(pagina)
+
+            if not franjas or any(
+
+                d not in DIAS
+                or n not in {x[0] for x in franjas}
+
+                for d, n in celdas
+
+            ):
+
+                raise RuntimeError(
+                    "Franjas históricas inconsistentes."
+                )
+
+            # Nombres de hojas compatibles con Excel.
+
+            nombre = re.sub(
+                r"[\[\]:*?/\\\x00-\x1F]",
+                " ",
+                pagina["nombre"]
+            )
+
+            nombre = nombre.strip(" '") or "Horario"
+
+            hoja = libro.create_sheet(
+                f"{indice:03d} {nombre}"[:31]
+            )
+
+
+            # Registrar información en el resumen.
+
+            for col, valor in enumerate(
+
+                [
+                    indice,
+                    pagina["nombre"],
+                    pagina["turno"],
+                    len(celdas),
+                    hoja.title
+                ],
+
+                1
+
+            ):
+
+                estilo(
+                    escribir(
+                        resumen,
+                        4+indice,
+                        col,
+                        valor
+                    )
+                )
+
+            resumen.row_dimensions[4+indice].height = max(
+                30,
+                14 * max(
+                    1,
+                    len(wrap(pagina["nombre"], 46))
+                ) + 8
+            )
+
+
+            # ====================================================
+            # ENCABEZADO DE CADA HORARIO
+            # ====================================================
+
+            preparar(
+                hoja,
+                [24] + [30]*len(DIAS)
+            )
+
+            columnas = 1 + len(DIAS)
+
+            banda(
+                hoja,
+                1,
+                "INSTITUTO TÉCNICO PRIMERO DE MAYO",
+                columnas
+            )
+
+            banda(
+                hoja,
+                2,
+                f"ASIGNADOC · {v['anio']} "
+                f"· versión {v['version']} · PUBLICADO",
+                columnas
+            )
+
+            banda(
+                hoja,
+                3,
+                pagina["nombre"],
+                columnas,
+                verde
+            )
+
+            banda(
+                hoja,
+                4,
+                f"{pagina['turno']} · "
+                f"{len(celdas)} horas clase semanales · {fecha}",
+                columnas
+            )
+
+            encabezados(
+                hoja,
+                5,
+                ["Franja"] + [
+                    DIAS[d] for d in sorted(DIAS)
+                ]
+            )
+
+            hoja.freeze_panes = "B6"
+
+            hoja.print_title_rows = "1:5"
+
+            indices = {}
+
+            r = 6
+
+            fin_previo = None
+
+
+            # ====================================================
+            # CUADRICULA SEMANAL
+            # ====================================================
+
+            for n, ini, fin in franjas:
+
+                if (
+                    fin_previo is not None
+                    and ini > fin_previo
+                ):
+
+                    estilo(
+                        escribir(
+                            hoja,
+                            r,
+                            1,
+                            f"{hora(fin_previo)} – {hora(ini)}"
+                        ),
+                        claro,
+                        True
+                    )
+
+                    hoja.merge_cells(
+                        start_row=r,
+                        start_column=2,
+                        end_row=r,
+                        end_column=columnas
+                    )
+
+                    estilo(
+                        escribir(
+                            hoja, r, 2,
+                            "RECESO / PAUSA"
+                        ),
+                        claro,
+                        True,
+                        centro=True
+                    )
+
+                    hoja.row_dimensions[r].height = 22
+
+                    r += 1
+
+                indices[n] = r
+
+                estilo(
+                    escribir(
+                        hoja,
+                        r,
+                        1,
+                        f"{n}.ª hora\n{hora(ini)} – {hora(fin)}"
+                    ),
+                    claro,
+                    True
+                )
+
+                hoja.row_dimensions[r].height = 34
+
+                for col, d in enumerate(
+                    sorted(DIAS), 2
+                ):
+
+                    entradas = []
+
+                    for f in celdas.get((d, n), []):
+
+                        responsable = (
+
+                            f["grupo"]
+
+                            if pagina["por_docente"]
+
+                            else f["docente"]
+
+                        )
+
+                        entradas.append(
+                            f"{f['materia']}\n"
+                            f"{responsable}\n"
+                            f"{f['espacio']}"
+                        )
+
+                    valor = (
+                        "\n\n".join(entradas)
+                        or "—"
+                    )
+
+                    estilo(
+                        escribir(
+                            hoja, r, col, valor
+                        )
+                    )
+
+                fin_previo = fin
+
+                r += 1
+
+
+            # ====================================================
+            # FUSION DE BLOQUES TECNICOS CONTINUOS
+            # ====================================================
+
+            for col, d in enumerate(
+                sorted(DIAS), 2
+            ):
+
+                anterior = None
+
+                anterior_fin = None
+
+                inicio = None
+
+                uniones = {}
+
+                for n, ini, fin in franjas:
+
+                    actuales = celdas.get(
+                        (d, n), []
+                    )
+
+                    rr = indices[n]
+
+                    if (
+
+                        actuales
+
+                        and actuales == anterior
+
+                        and ini == anterior_fin
+
+                        and inicio is not None
+
+                    ):
+
+                        uniones[inicio] = rr
+
+                    else:
+
+                        inicio = rr
+
+                    anterior = actuales
+
+                    anterior_fin = fin
+
+                for a, b in uniones.items():
+
+                    hoja.merge_cells(
+                        start_row=a,
+                        start_column=col,
+                        end_row=b,
+                        end_column=col
+                    )
+
+
+            # Ajustar alturas de acuerdo con el contenido.
+
+            for rr in indices.values():
+
+                maximo = 34
+
+                for col in range(2, columnas+1):
+
+                    celda = hoja.cell(rr, col)
+
+                    if celda.value is None:
+
+                        continue
+
+                    lineas_texto = sum(
+
+                        max(1, len(wrap(x, width=28)))
+
+                        for x in str(
+                            celda.value
+                        ).split("\n")
+
+                    )
+
+                    alto = 14 * lineas_texto + 8
+
+                    extension = next(
+
+                        (
+                            m.max_row-m.min_row+1
+
+                            for m in hoja.merged_cells.ranges
+
+                            if m.min_row == rr
+
+                            and m.min_col == col
+
+                            and m.max_col == col
+
+                        ),
+
+                        1
+
+                    )
+
+                    maximo = max(
+                        maximo, alto/extension
+                    )
+
+                hoja.row_dimensions[rr].height = min(
+                    409, maximo
+                )
+
+            hoja.print_area = (
+                f"A1:{get_column_letter(columnas)}{r-1}"
+            )
+
+
+            # ====================================================
+            # REGISTRAR FILAS EN EL DETALLE GENERAL
+            # ====================================================
+
+            for f in sorted(
+
+                pagina["filas"],
+
+                key=lambda x: (
+                    x["dia"],
+                    x["inicio"],
+                    x["docente_id"]
+                )
+
+            ):
+
+                valores = [
+
+                    DIAS[f["dia"]],
+
+                    f["turno"],
+
+                    f["grupo"],
+
+                    f["docente"],
+
+                    f["materia"],
+
+                    f["espacio"],
+
+                    f["franja_inicio"],
+
+                    f["duracion"],
+
+                    f["inicio"]/1440,
+
+                    f["fin"]/1440
+
+                ]
+
+                for col, valor in enumerate(
+                    valores, 1
+                ):
+
+                    celda = escribir(
+                        detalle,
+                        rd,
+                        col,
+                        valor
+                    )
+
+                    estilo(celda)
+
+                    if col in (9, 10):
+
+                        celda.number_format = "[h]:mm"
+
+                detalle.row_dimensions[rd].height = max(
+
+                    24,
+
+                    14 * max(
+
+                        max(
+                            1,
+                            len(wrap(str(valor), ancho))
+                        )
+
+                        for valor, ancho in zip(
+                            valores[:6],
+                            (13, 16, 30, 28, 41, 26)
+                        )
+
+                    ) + 8
+
+                )
+
+                rd += 1
+
+
+        # ========================================================
+        # FILTROS E IMPRESION
+        # ========================================================
+
+        resumen.auto_filter.ref = (
+            f"A4:E{4+len(paginas)}"
+        )
+
+        resumen.print_title_rows = "1:4"
+
+        detalle.auto_filter.ref = (
+            f"A3:J{rd-1}"
+        )
+
+        detalle.print_title_rows = "1:3"
+
+        salida = BytesIO()
+
+        libro.save(salida)
+
+        libro.close()
+
+        return salida.getvalue()
 
 
 # ============================================================
