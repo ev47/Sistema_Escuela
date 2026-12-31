@@ -1629,7 +1629,7 @@ class SistemaEscuelaConsola:
         }
 
         materias = {
-            x["materia"].casefold()
+            x["materia_clave"]
             for x in datos
         }
 
@@ -1855,16 +1855,25 @@ class SistemaEscuelaConsola:
             for fila in filas
         ]
 
+        import unicodedata
+
+        def normalizar(valor):
+            return "".join(c for c in unicodedata.normalize("NFD", valor.casefold())
+                           if not unicodedata.combining(c))
+
+        barra = ctk.CTkFrame(marco, fg_color="transparent")
+        barra.pack(fill="x", padx=10, pady=10)
         buscador = ctk.CTkEntry(
-            marco,
+            barra,
             placeholder_text="Buscar en la tabla..."
         )
 
-        buscador.pack(
-            fill="x",
-            padx=10,
-            pady=10
-        )
+        buscador.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkButton(barra, text="Limpiar búsqueda",
+                      command=lambda: limpiar_busqueda(),
+                      fg_color=self.colores["verde"]).pack(side="left", padx=5)
+        contador = ctk.CTkLabel(barra, text="")
+        contador.pack(side="right", padx=8)
 
         contenedor = ctk.CTkFrame(
             marco,
@@ -1907,7 +1916,7 @@ class SistemaEscuelaConsola:
 
         def cargar_filas(evento=None):
 
-            filtro = buscador.get().strip().lower()
+            filtro = normalizar(buscador.get().strip())
 
             tabla_grafica.delete(
                 *tabla_grafica.get_children()
@@ -1915,7 +1924,7 @@ class SistemaEscuelaConsola:
 
             visibles = [
                 fila for fila in datos
-                if filtro in " ".join(fila).lower()
+                if filtro in normalizar(" ".join(fila))
             ]
 
             for numero, fila in enumerate(visibles):
@@ -1929,6 +1938,14 @@ class SistemaEscuelaConsola:
                         else "impar",
                     )
                 )
+
+            contador.configure(text=f"{len(visibles)} de {len(datos)} filas")
+            tabla_grafica.yview_moveto(0)
+
+        def limpiar_busqueda():
+            buscador.delete(0, "end")
+            cargar_filas()
+            tabla_grafica.xview_moveto(0)
 
         buscador.bind("<KeyRelease>", cargar_filas)
 
@@ -2714,52 +2731,30 @@ class SistemaEscuelaConsola:
 
 
     def leer_carga_academica_bd(self, anio=None):
-
         conexion = self.conexion_academica()
-
         with self.repo.transaccion(escritura=False):
-
             with conexion.cursor() as cursor:
-
-                cursor.execute(
-                    """
-                    SELECT
-                        fila_excel,
-                        referencia_excel,
-                        nombre_docente,
-                        espacio_curricular,
-                        horas_clase,
-                        grado,
-                        modalidad,
-                        seccion,
-                        jornada,
-                        area
-                    FROM vw_carga_academica
-                    WHERE anio = :anio
-                    ORDER BY fila_excel
-                    """,
-                    anio=self.anio_activo_institucional(cursor, esperado=anio)
-                )
-
+                cursor.execute("""
+                    SELECT v.fila_excel, v.referencia_excel, v.nombre_docente,
+                           v.espacio_curricular, v.horas_clase, v.grado,
+                           v.modalidad, v.seccion, v.jornada, v.area,
+                           v.materia_id, m.nombre
+                    FROM vw_carga_academica v
+                    LEFT JOIN materias m ON m.id = v.materia_id
+                    WHERE v.anio = :anio
+                    ORDER BY v.fila_excel
+                """, anio=self.anio_activo_institucional(cursor, esperado=anio))
                 filas = cursor.fetchall()
 
-        return [
-
-            {
-                "fila": fila[0],
-                "referencia": fila[1],
-                "docente": fila[2],
-                "materia": fila[3],
-                "horas": int(fila[4]),
-                "grado": str(fila[5]),
-                "modalidad": fila[6],
-                "seccion": fila[7],
-                "jornada": fila[8].title(),
-                "area": fila[9] or ""
-            }
-
-            for fila in filas
-        ]
+        return [{
+            "fila": f[0], "referencia": f[1], "docente": f[2],
+            "materia_original": f[3], "materia": f[11] or f[3],
+            "materia_id": f[10] if f[11] is not None else None,
+            "materia_clave": ("ID", f[10]) if f[10] is not None and f[11] is not None
+                             else ("ORIGEN", " ".join(f[3].split()).casefold()),
+            "horas": int(f[4]), "grado": str(f[5]), "modalidad": f[6],
+            "seccion": f[7], "jornada": f[8].strip().title(), "area": f[9] or ""
+        } for f in filas]
 
 
     def importar_excel_academico(self):
@@ -2903,7 +2898,7 @@ class SistemaEscuelaConsola:
         }
 
         materias = {
-            x["materia"].casefold()
+            x["materia_clave"]
             for x in datos
         }
 
@@ -2957,6 +2952,10 @@ class SistemaEscuelaConsola:
             3
         )
 
+        ctk.CTkLabel(
+            self.area, text=f"Indicadores globales del periodo {anio}",
+            text_color=self.colores["gris"]
+        ).pack(anchor="w", padx=25)
         filtros = ctk.CTkFrame(
             self.area,
             fg_color="#FFFFFF"
@@ -2995,6 +2994,8 @@ class SistemaEscuelaConsola:
             value="Por asignatura"
         )
 
+        alcance = ctk.CTkLabel(self.area, text="")
+        alcance.pack(anchor="w", padx=25)
         contenedor = ctk.CTkFrame(
             self.area,
             fg_color="transparent"
@@ -3019,6 +3020,10 @@ class SistemaEscuelaConsola:
                 or x["jornada"] == seleccion
             ]
 
+            alcance.configure(text=(
+                f"Jornada: {seleccion} | {len(registros)} registros | "
+                f"{sum(x['horas'] for x in registros)} horas docentes"
+            ))
             area_original = self.area
 
             self.area = contenedor
@@ -3059,28 +3064,11 @@ class SistemaEscuelaConsola:
 
                         total = matutina + vespertina
 
-                        if seleccion != "Todas":
-
-                            estado = "Vista parcial"
-
-                        elif total < 36:
-
-                            estado = "Menor a referencia"
-
-                        elif total == 36:
-
-                            estado = "Igual a referencia"
-
-                        else:
-
-                            estado = "Mayor a referencia"
-
                         filas.append((
                             nombres[clave],
-                            matutina,
-                            vespertina,
-                            total,
-                            estado
+                            matutina if seleccion != "Vespertina" else "—",
+                            vespertina if seleccion != "Matutina" else "—",
+                            total
                         ))
 
                     self.tabla_visual(
@@ -3088,8 +3076,7 @@ class SistemaEscuelaConsola:
                             "Docente",
                             "Matutina",
                             "Vespertina",
-                            "Total semanal",
-                            "Referencia 36 h"
+                            "Total semanal" if seleccion == "Todas" else "Total del filtro"
                         ),
                         filas
                     )
@@ -3159,6 +3146,14 @@ class SistemaEscuelaConsola:
             padx=10
         )
 
+        def limpiar_filtros():
+            jornada.set("Todas")
+            vista.set("Por asignatura")
+            actualizar()
+
+        ctk.CTkButton(filtros, text="Limpiar filtros",
+                      command=limpiar_filtros,
+                      fg_color=self.colores["verde"]).pack(side="left", padx=10)
         actualizar()
 
         ctk.CTkLabel(
@@ -3318,23 +3313,11 @@ class SistemaEscuelaConsola:
                 ("Consultar propuesta generada", self.ver_propuesta_motor),
                 ("Diagnóstico del motor", self.diagnostico_motor_visual),
                 (
-                    "Ver horario semanal",
+                    "Ver horario semanal oficial",
                     self.ver_horario
                 ),
                 (
-                    "Filtrar por grupo",
-                    lambda: self.ver_horario("grupo")
-                ),
-                (
-                    "Filtrar por docente",
-                    lambda: self.ver_horario("docente")
-                ),
-                (
-                    "Filtrar por día",
-                    lambda: self.ver_horario("dia")
-                ),
-                (
-                    "Consultar carga semanal por docente",
+                    "Consultar carga académica por docente",
                     self.ver_carga
                 )
             ]
@@ -10459,88 +10442,31 @@ class SistemaEscuelaConsola:
         )
 
 
-    def ver_horario(self, filtro=None):
-
-        h = leer_horario(self.repo)
-
-        clases = ordenar(h.asignaciones)
-
-        if filtro == "grupo":
-
-            grupo = elegir(
-                "Grupo",
-                opciones_grupos(h)
-            )
-
-            clases = [
-                a for a in clases
-                if a.grupo_id == grupo
-            ]
-
-        elif filtro == "docente":
-
-            docente = elegir(
-                "Docente",
-                opciones_docentes(h)
-            )
-
-            clases = [
-                a for a in clases
-                if a.docente_id == docente
-            ]
-
-        elif filtro == "dia":
-
-            dia = elegir("Día", DIAS)
-
-            clases = [
-                a for a in clases
-                if a.dia == dia
-            ]
-
-        tabla(
-            (
-                "Día",
-                "Horario",
-                "Grupo",
-                "Materia",
-                "Docente"
-            ),
-            [
-                detalle(h, a)
-                for a in clases
-            ]
-        )
+    def ver_horario(self):
+        anio = self.anio_activo_institucional()
+        publicados = [(i, v) for i, a, v in self.listar_publicaciones_rbac() if int(a) == anio]
+        if not publicados:
+            print(f"Periodo {anio}: todavía no existe un horario oficial publicado.")
+            print("La carga académica importada no es un horario calendarizado.")
+            return
+        if len(publicados) != 1:
+            raise RuntimeError("Existe más de una publicación vigente. Revise Oracle.")
+        i, _ = publicados[0]
+        datos = self.consultar_publicacion_rbac(i)
+        if int(datos["anio"]) != anio:
+            raise RuntimeError("El periodo de la publicación no coincide.")
+        print(f"Periodo {anio} | Versión {datos['version']} | PUBLICADO")
+        def hora(m):
+            return f"{int(m)//60:02d}:{int(m)%60:02d}"
+        tabla(("Día", "Horario", "Jornada", "Grupo", "Materia", "Docente", "Espacio"), [
+            (DIAS[f["dia"]], f"{hora(f['inicio'])}–{hora(f['fin'])}", f["turno"],
+             f["grupo"], f["materia"], f["docente"], f["espacio"])
+            for f in datos["filas"]
+        ])
 
 
     def ver_carga(self):
-
-        h = leer_horario(self.repo)
-
-        print(
-            "Máximo semanal por docente · "
-            f"{hhmm(MAX_MINUTOS_SEMANA)} horas\n"
-        )
-
-        tabla(
-            (
-                "ID",
-                "Docente",
-                "Asignado",
-                "Disponible"
-            ),
-
-            [
-                (
-                    i,
-                    nom,
-                    hhmm(usado),
-                    hhmm(libre)
-                )
-                for i, nom, usado, libre
-                in carga_docentes(h)
-            ]
-        )
+        self.listar_docentes()
 
 
     # ========================================================
@@ -12887,7 +12813,7 @@ class SistemaEscuelaConsola:
             r["total"] += horas
 
             r["materias"].add(
-                " ".join(dato["materia"].split()).casefold()
+                dato["materia_clave"]
             )
 
             r["secciones"].add(tuple(
@@ -12929,49 +12855,89 @@ class SistemaEscuelaConsola:
 
 
     def listar_materias(self):
+        datos = self.leer_carga_academica_bd()
 
-        resumen = {}
+        def nivel(d):
+            grado = int(d["grado"])
+            m = " ".join(d["modalidad"].upper().split())
+            if grado == 7 and m == "III CICLO EBT":
+                return "III Ciclo EBT"
+            if grado in (7, 8, 9) and m == "III CICLO EDUCACIÓN BÁSICA":
+                return "III Ciclo Educación Básica"
+            if 10 <= grado <= 12:
+                if m == "BCH":
+                    return "BCH"
+                if m.startswith("BTP ") or m in {"AUTOMOTRIZ", "METÁLICAS", "REFRIGERACIÓN"}:
+                    return "Modalidades técnicas"
+            return "Por clasificar"
 
-        for dato in self.leer_carga_academica_bd():
+        def resumir(registros):
+            resumen = {}
+            for d in registros:
+                r = resumen.setdefault(d["materia_clave"], {
+                    "nombre": d["materia"], "niveles": set(), "registros": 0,
+                    "horas": 0, "docentes": set()
+                })
+                r["niveles"].add(nivel(d))
+                r["registros"] += 1
+                r["horas"] += d["horas"]
+                r["docentes"].add(" ".join(d["docente"].split()).casefold())
+            return [(r["nombre"], " / ".join(sorted(r["niveles"])), r["registros"],
+                     r["horas"], len(r["docentes"]))
+                    for r in sorted(resumen.values(), key=lambda r: r["nombre"].casefold())]
 
-            nombre = " ".join(dato["materia"].split())
+        columnas = ("Asignatura", "Nivel", "Registros", "Horas docentes", "Referencias docentes")
+        if not hasattr(self, "area"):
+            tabla(columnas, resumir(datos))
+            return
 
-            r = resumen.setdefault(nombre.casefold(), {
-                "nombre": nombre,
-                "registros": 0,
-                "horas": 0,
-                "docentes": set()
-            })
+        ctk = self.ctk
+        filtros = ctk.CTkFrame(self.area, fg_color="#FFFFFF")
+        filtros.pack(fill="x", padx=25, pady=10)
+        opciones = [
+            ("Nivel", ["Todos"] + sorted({nivel(d) for d in datos}), nivel),
+            ("Grado", ["Todos"] + sorted({d["grado"] for d in datos}, key=int), lambda d: d["grado"]),
+            ("Modalidad", ["Todos"] + sorted({d["modalidad"] for d in datos}), lambda d: d["modalidad"]),
+            ("Jornada", ["Todos", "Matutina", "Vespertina"], lambda d: d["jornada"])
+        ]
+        variables = [ctk.StringVar(value="Todos") for _ in opciones]
+        estado = ctk.CTkLabel(self.area, text="")
+        estado.pack(anchor="w", padx=25)
+        contenedor = ctk.CTkFrame(self.area, fg_color="transparent")
+        contenedor.pack(fill="both", expand=True)
 
-            r["registros"] += 1
+        def actualizar(_=None):
+            for w in contenedor.winfo_children():
+                w.destroy()
+            registros = [d for d in datos if all(
+                var.get() == "Todos" or var.get() == op[2](d)
+                for var, op in zip(variables, opciones))]
+            filas = resumir(registros)
+            pendientes = sum(d["materia_id"] is None for d in registros)
+            estado.configure(text=f"{len(filas)} asignaturas/referencias | {len(registros)} registros | "
+                                  f"{sum(d['horas'] for d in registros)} horas | {pendientes} sin vincular"
+                             )
+            area = self.area
+            self.area = contenedor
+            try:
+                self.tabla_visual(columnas, filas)
+            finally:
+                self.area = area
 
-            r["horas"] += dato["horas"]
+        for i, ((etiqueta, valores, _), var) in enumerate(zip(opciones, variables)):
+            filtros.grid_columnconfigure(i, weight=1)
+            ctk.CTkLabel(filtros, text=etiqueta).grid(row=0, column=i, padx=8, pady=(8, 0), sticky="w")
+            ctk.CTkOptionMenu(filtros, variable=var, values=valores, command=actualizar,
+                              fg_color=self.colores["verde"]).grid(row=1, column=i, padx=8, pady=8, sticky="ew")
 
-            r["docentes"].add(
-                " ".join(dato["docente"].split()).casefold()
-            )
+        def limpiar():
+            for var in variables:
+                var.set("Todos")
+            actualizar()
 
-        print(
-            "Asignaturas de la carga académica vigente."
-        )
-
-        tabla(
-            (
-                "Asignatura",
-                "Registros",
-                "Horas docentes",
-                "Referencias docentes"
-            ),
-            [
-                (
-                    r["nombre"],
-                    r["registros"],
-                    r["horas"],
-                    len(r["docentes"])
-                )
-                for _, r in sorted(resumen.items())
-            ]
-        )
+        ctk.CTkButton(filtros, text="Limpiar filtros", command=limpiar,
+                      fg_color=self.colores["verde"]).grid(row=1, column=4, padx=8, pady=8)
+        actualizar()
 
 
     def crear_materia(self):
@@ -13107,18 +13073,6 @@ class SistemaEscuelaConsola:
                 (
                     "Consultar jornadas y franjas académicas",
                     self.listar_jornadas
-                ),
-                (
-                    "Registrar un grupo (motor anterior)",
-                    self.crear_grupo
-                ),
-                (
-                    "Registrar una jornada (motor anterior)",
-                    self.crear_jornada
-                ),
-                (
-                    "Registrar un bloque de clase (motor anterior)",
-                    self.crear_bloque
                 )
             ]
         )
@@ -14281,7 +14235,7 @@ class SistemaEscuelaConsola:
             )
 
             r["materias"].add(
-                " ".join(dato["materia"].split()).casefold()
+                dato["materia_clave"]
             )
 
         print(
