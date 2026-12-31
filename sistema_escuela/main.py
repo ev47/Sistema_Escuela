@@ -5241,6 +5241,824 @@ class SistemaEscuelaConsola:
         )
 
 
+    # ============================================================
+    # 3.3 - REVISION Y PUBLICACION DE HORARIOS
+    # ============================================================
+
+    def leer_version_publicacion(
+        self,
+        cur,
+        identificador,
+        bloquear=False
+    ):
+
+        import json
+        import hashlib
+
+        sql = """
+            SELECT periodo_id,
+                   version,
+                   estado,
+                   estado_solver,
+                   huella_entrada,
+                   huella_propuesta,
+                   instantanea_json,
+                   resumen_json
+            FROM horarios_generados
+            WHERE id = :i
+        """
+
+        cur.execute(
+            sql + (" FOR UPDATE" if bloquear else ""),
+            i=identificador
+        )
+
+        cab = cur.fetchone()
+
+        if cab is None:
+            raise RuntimeError("Versión inexistente.")
+
+        (
+            periodo,
+            version,
+            estado,
+            solver,
+            hu,
+            hp,
+            snap,
+            resumen
+        ) = cab
+
+        def leer(x):
+            return json.loads(
+                x.read() if hasattr(x, "read") else x
+            )
+
+        snap = leer(snap)
+        resumen = leer(resumen)
+
+        if solver is None:
+
+            if (
+                resumen.get("estado") != "VALIDADO_MANUAL"
+                or resumen.get("modo") != "MANUAL"
+            ):
+                raise RuntimeError(
+                    "Origen manual inconsistente."
+                )
+
+        elif (
+            solver not in ("FEASIBLE", "OPTIMAL")
+            or resumen.get("estado") != solver
+        ):
+            raise RuntimeError(
+                "Estado del motor inconsistente."
+            )
+
+        cur.execute("""
+            SELECT b.demanda_indice,
+                   b.bloque_indice,
+                   b.grupo_id,
+                   b.jornada_id,
+                   b.dia,
+                   b.franja_inicio,
+                   b.duracion,
+                   b.inicio_min,
+                   b.fin_min,
+                   b.regla,
+                   r.orden,
+                   r.materia_id,
+                   r.docente_id,
+                   r.espacio_id
+            FROM horario_bloques b
+            LEFT JOIN horario_recursos r
+                ON r.bloque_id = b.id
+            WHERE b.horario_id = :h
+            ORDER BY b.demanda_indice,
+                     b.bloque_indice,
+                     r.orden
+        """, h=identificador)
+
+        bloques = {}
+
+        for (
+            di, bi, g, j, dia, n, h,
+            ini, fin, regla, o, m, d, e
+        ) in cur.fetchall():
+
+            f = bloques.setdefault(
+                (di, bi),
+                dict(
+                    demanda_id=di,
+                    bloque_id=bi,
+                    grupo_id=g,
+                    jornada_id=j,
+                    dia=dia,
+                    franja_inicio=n,
+                    duracion=h,
+                    inicio_min=ini,
+                    fin_min=fin,
+                    regla=regla,
+                    materia_ids=[],
+                    docente_ids=[],
+                    espacio_ids=[]
+                )
+            )
+
+            if (
+                o != len(f["materia_ids"]) + 1
+                or None in (m, d, e)
+            ):
+                raise RuntimeError(
+                    "Recursos históricos inconsistentes."
+                )
+
+            f["materia_ids"].append(m)
+            f["docente_ids"].append(d)
+            f["espacio_ids"].append(e)
+
+        filas = [
+            bloques[k]
+            for k in sorted(bloques)
+        ]
+
+        entrada = self.restaurar_entrada_motor(snap)
+
+        calculada = hashlib.sha256(
+            self.json_canonico_motor({
+                "entrada": snap,
+                "filas": filas
+            }).encode("utf-8")
+        ).hexdigest()
+
+        if (
+            not filas
+            or entrada["periodo_id"] != periodo
+            or self.huella_entrada_motor(entrada) != hu
+            or calculada != hp
+        ):
+            raise RuntimeError(
+                "La integridad de la versión no pudo verificarse."
+            )
+
+        return dict(
+            id=identificador,
+            periodo_id=periodo,
+            version=version,
+            estado=estado,
+            huella_entrada=hu,
+            huella_propuesta=hp,
+            entrada=entrada,
+            filas=filas
+        )
+
+
+    def revisar_version_publicacion(self, identificador):
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                v = self.leer_version_publicacion(
+                    cur,
+                    identificador
+                )
+
+        errores = list(
+            self.validar_propuesta_motor(
+                v["entrada"],
+                v["filas"]
+            )
+        )
+
+        actual = self.preparar_entrada_motor(
+            v["entrada"]["anio"]
+        )
+
+        errores.extend(actual["errores"])
+
+        if (
+            not actual["errores"]
+            and self.huella_entrada_motor(actual)
+            != v["huella_entrada"]
+        ):
+            errores.append(
+                "La configuración académica actual "
+                "difiere de esta versión."
+            )
+
+        return v, errores
+
+
+    def cambiar_estado_horario(
+        self,
+        identificador,
+        esperado,
+        destino,
+        observacion=""
+    ):
+
+        acciones = {
+            ("BORRADOR", "EN_REVISION"):
+                "SOLICITAR_REVISION",
+
+            ("EN_REVISION", "APROBADO"):
+                "APROBAR_HORARIO",
+
+            ("EN_REVISION", "RECHAZADO"):
+                "RECHAZAR_HORARIO",
+
+            ("APROBADO", "PUBLICADO"):
+                "PUBLICAR_HORARIO"
+        }
+
+        permiso = acciones.get((esperado, destino))
+
+        if permiso is None:
+            raise RuntimeError(
+                "Transición de estado no permitida."
+            )
+
+        # Integración futura con usuarios y permisos RBAC.
+        # Sin autorización comprobada, denegar la operación.
+
+        autorizar = getattr(
+            self,
+            "autorizar_accion_horario",
+            None
+        )
+
+        actor = (
+            autorizar(permiso)
+            if callable(autorizar)
+            else None
+        )
+
+        if type(actor) is not int or actor <= 0:
+            raise PermissionError(
+                "Acceso no autorizado. "
+                "Falta habilitar usuarios y permisos."
+            )
+
+        observacion = str(observacion).strip()
+
+        if len(observacion) > 500:
+            raise ValueError(
+                "Observación: máximo 500 caracteres."
+            )
+
+        if destino == "RECHAZADO" and not observacion:
+            raise ValueError(
+                "Indique el motivo del rechazo."
+            )
+
+        if getattr(self, "_motor_en_curso", False):
+            raise RuntimeError(
+                "Espere a que finalice el motor."
+            )
+
+        comprobar = getattr(
+            self,
+            "validar_vigencia_publicacion_bloqueada",
+            None
+        )
+
+        if destino != "RECHAZADO" and not callable(comprobar):
+            raise RuntimeError(
+                "Falta integrar la validación de vigencia "
+                "bajo bloqueo Oracle."
+            )
+
+        # Revisar la versión antes de actualizar estados.
+
+        if destino == "RECHAZADO":
+
+            conexion = self.conexion_academica()
+
+            with self.repo.transaccion(escritura=False):
+
+                with conexion.cursor() as cur:
+
+                    revision = self.leer_version_publicacion(
+                        cur,
+                        identificador
+                    )
+
+        else:
+
+            revision, errores = self.revisar_version_publicacion(
+                identificador
+            )
+
+            if errores:
+                raise RuntimeError("\n".join(errores))
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                # Bloquear el periodo académico.
+
+                cur.execute("""
+                    SELECT id
+                    FROM periodos_academicos
+                    WHERE id = :p
+                    AND estado = 'ACTIVO'
+                    FOR UPDATE
+                """, p=revision["periodo_id"])
+
+                if cur.fetchone() is None:
+                    raise RuntimeError(
+                        "Periodo académico no activo."
+                    )
+
+                v = self.leer_version_publicacion(
+                    cur,
+                    identificador,
+                    bloquear=True
+                )
+
+                if (
+                    v["estado"] != esperado
+                    or v["periodo_id"] != revision["periodo_id"]
+                    or v["huella_propuesta"]
+                        != revision["huella_propuesta"]
+                ):
+                    raise RuntimeError(
+                        "La versión cambió. "
+                        "Actualice y vuelva a revisar."
+                    )
+
+                # Revalidación definitiva dentro de Oracle.
+
+                if destino != "RECHAZADO":
+
+                    errores = comprobar(cur, v)
+
+                    if not isinstance(errores, (list, tuple)):
+                        raise RuntimeError(
+                            "Validación transaccional no disponible."
+                        )
+
+                    if errores:
+                        raise RuntimeError(
+                            "\n".join(map(str, errores))
+                        )
+
+                # Tabla prevista para la migración de auditoría.
+
+                cur.execute("""
+                    SELECT horario_id,
+                           actor_id,
+                           estado_anterior,
+                           estado_nuevo,
+                           observacion,
+                           fecha_evento
+                    FROM horario_eventos
+                    WHERE 1 = 0
+                """)
+
+                def registrar(hid, anterior, nuevo, motivo):
+
+                    cur.execute("""
+                        UPDATE horarios_generados
+                        SET estado = :nuevo
+                        WHERE id = :i
+                        AND estado = :anterior
+                    """,
+                        nuevo=nuevo,
+                        i=hid,
+                        anterior=anterior
+                    )
+
+                    if cur.rowcount != 1:
+                        raise RuntimeError(
+                            "Cambio de estado concurrente."
+                        )
+
+                    cur.execute("""
+                        INSERT INTO horario_eventos (
+                            horario_id,
+                            actor_id,
+                            estado_anterior,
+                            estado_nuevo,
+                            observacion,
+                            fecha_evento
+                        )
+                        VALUES (
+                            :h,
+                            :a,
+                            :ant,
+                            :n,
+                            :o,
+                            SYSTIMESTAMP
+                        )
+                    """,
+                        h=hid,
+                        a=actor,
+                        ant=anterior,
+                        n=nuevo,
+                        o=motivo or None
+                    )
+
+                # Mantener una sola publicación oficial por periodo.
+
+                if destino == "PUBLICADO":
+
+                    cur.execute("""
+                        SELECT id
+                        FROM horarios_generados
+                        WHERE periodo_id = :p
+                        AND estado = 'PUBLICADO'
+                        FOR UPDATE
+                    """, p=v["periodo_id"])
+
+                    anteriores = cur.fetchall()
+
+                    if len(anteriores) > 1:
+                        raise RuntimeError(
+                            "Ya existen múltiples publicaciones oficiales."
+                        )
+
+                    for (anterior_id,) in anteriores:
+
+                        registrar(
+                            anterior_id,
+                            "PUBLICADO",
+                            "HISTORICO",
+                            f"Sustituido por versión {v['version']}."
+                        )
+
+                registrar(
+                    identificador,
+                    esperado,
+                    destino,
+                    observacion
+                )
+
+        return destino
+
+
+    # ============================================================
+    # INTERFAZ DE REVISION Y PUBLICACION
+    # ============================================================
+
+    def publicacion_horarios_visual(self):
+
+        from tkinter import StringVar
+
+        ctk = self.ctk
+
+        ventana = ctk.CTkToplevel(self.ventana)
+
+        ventana.title(
+            "AsignaDoc · Revisión y publicación"
+        )
+
+        ventana.geometry("960x700")
+        ventana.transient(self.ventana)
+
+        cuerpo = ctk.CTkFrame(ventana)
+
+        cuerpo.pack(
+            fill="both",
+            expand=True,
+            padx=16,
+            pady=16
+        )
+
+        ctk.CTkLabel(
+            cuerpo,
+            text="Versiones de horarios",
+            font=("Arial", 22, "bold")
+        ).pack(
+            anchor="w",
+            padx=12,
+            pady=8
+        )
+
+        autorizado = callable(
+            getattr(
+                self,
+                "autorizar_accion_horario",
+                None
+            )
+        )
+
+        vigencia = callable(
+            getattr(
+                self,
+                "validar_vigencia_publicacion_bloqueada",
+                None
+            )
+        )
+
+        ctk.CTkLabel(
+            cuerpo,
+            wraplength=850,
+            justify="left",
+            text=(
+                "Las transiciones requieren autorización "
+                "institucional y auditoría Oracle."
+                if autorizado else
+                "Modo consulta: aprobación y publicación "
+                "bloqueadas hasta habilitar usuarios y permisos."
+            )
+        ).pack(anchor="w", padx=12, pady=6)
+
+        mapa = {}
+
+        seleccion = StringVar(
+            master=ventana,
+            value="Seleccione"
+        )
+
+        selector = ctk.CTkOptionMenu(
+            cuerpo,
+            values=["Seleccione"],
+            variable=seleccion
+        )
+
+        selector.pack(fill="x", padx=12, pady=8)
+
+        reporte = ctk.CTkTextbox(
+            cuerpo,
+            height=250,
+            wrap="word"
+        )
+
+        reporte.pack(
+            fill="both",
+            expand=True,
+            padx=12,
+            pady=8
+        )
+
+        reporte.configure(state="disabled")
+
+        observacion = ctk.CTkEntry(
+            cuerpo,
+            placeholder_text="Observación / motivo de rechazo"
+        )
+
+        observacion.pack(
+            fill="x",
+            padx=12,
+            pady=6
+        )
+
+        def mostrar(texto):
+
+            reporte.configure(state="normal")
+            reporte.delete("1.0", "end")
+            reporte.insert("1.0", texto)
+            reporte.configure(state="disabled")
+
+        def elegir():
+            return mapa.get(seleccion.get())
+
+        destinos = {
+            "EN_REVISION": (
+                "BORRADOR",
+                "Solicitar revisión"
+            ),
+            "APROBADO": (
+                "EN_REVISION",
+                "Aprobar"
+            ),
+            "RECHAZADO": (
+                "EN_REVISION",
+                "Rechazar"
+            ),
+            "PUBLICADO": (
+                "APROBADO",
+                "Publicar oficialmente"
+            )
+        }
+
+        botones = {}
+
+        def actualizar_botones(_=None):
+
+            fila = elegir()
+
+            for destino, boton in botones.items():
+
+                boton.configure(
+                    state="normal" if (
+                        autorizado
+                        and (vigencia or destino == "RECHAZADO")
+                        and fila
+                        and fila[3] == destinos[destino][0]
+                    ) else "disabled"
+                )
+
+        def recargar():
+
+            anterior = elegir()
+            mapa.clear()
+
+            try:
+
+                conexion = self.conexion_academica()
+
+                with self.repo.transaccion(escritura=False):
+
+                    with conexion.cursor() as cur:
+
+                        cur.execute("""
+                            SELECT h.id,
+                                   p.anio,
+                                   h.version,
+                                   h.estado
+                            FROM horarios_generados h
+                            JOIN periodos_academicos p
+                                ON p.id = h.periodo_id
+                            ORDER BY p.anio DESC,
+                                     h.version DESC
+                        """)
+
+                        for fila in cur.fetchall():
+
+                            i, anio, version, estado = fila
+
+                            mapa[
+                                f"{anio} · v{version} · "
+                                f"{estado} · ID {i}"
+                            ] = fila
+
+            except Exception as error:
+
+                mostrar(
+                    "No se pudieron consultar las versiones: "
+                    + str(error)
+                )
+
+            else:
+
+                mostrar(
+                    "Seleccione una versión y "
+                    "pulse Revisar integridad."
+                )
+
+            valores = list(mapa) or ["Sin versiones"]
+
+            selector.configure(values=valores)
+
+            seleccion.set(
+                next(
+                    (
+                        k for k, f in mapa.items()
+                        if anterior and f[0] == anterior[0]
+                    ),
+                    valores[0]
+                )
+            )
+
+            actualizar_botones()
+
+        def revisar():
+
+            fila = elegir()
+
+            if not fila:
+                return
+
+            try:
+
+                v, errores = self.revisar_version_publicacion(
+                    fila[0]
+                )
+
+                lineas = [
+                    f"Versión {v['version']} · {v['estado']}",
+                    f"Bloques: {len(v['filas'])}",
+                    f"Horas de sección: "
+                    f"{sum(f['duracion'] for f in v['filas'])}",
+                    "Integridad de la versión: verificada."
+                ]
+
+                if errores:
+
+                    lineas += [
+                        "",
+                        "No apta para nueva publicación:"
+                    ] + errores
+
+                else:
+
+                    lineas += [
+                        "",
+                        "Validación académica vigente: correcta.",
+                        "La revisión técnica no equivale "
+                        "a aprobación institucional."
+                    ]
+
+                mostrar("\n".join(lineas))
+
+            except Exception as error:
+
+                mostrar(
+                    "No se pudo completar la revisión: "
+                    + str(error)
+                )
+
+        def transicion(destino):
+
+            fila = elegir()
+
+            if not fila:
+                return
+
+            if not self.messagebox.askyesno(
+                "Confirmar transición",
+                f"¿Cambiar versión {fila[2]} de "
+                f"{fila[3]} a {destino}?",
+                parent=ventana
+            ):
+                return
+
+            try:
+
+                self.cambiar_estado_horario(
+                    fila[0],
+                    fila[3],
+                    destino,
+                    observacion.get()
+                )
+
+            except Exception as error:
+
+                self.messagebox.showerror(
+                    "Operación no realizada",
+                    str(error),
+                    parent=ventana
+                )
+
+                return
+
+            observacion.delete(0, "end")
+
+            recargar()
+
+            mostrar(
+                f"Estado confirmado en Oracle: {destino}."
+            )
+
+        acciones = ctk.CTkFrame(
+            cuerpo,
+            fg_color="transparent"
+        )
+
+        acciones.pack(fill="x", padx=12, pady=6)
+
+        ctk.CTkButton(
+            acciones,
+            text="Revisar integridad",
+            command=revisar
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            acciones,
+            text="Actualizar",
+            command=recargar
+        ).pack(side="left", padx=4)
+
+        flujo = ctk.CTkFrame(
+            cuerpo,
+            fg_color="transparent"
+        )
+
+        flujo.pack(fill="x", padx=12, pady=6)
+
+        for destino, (_, titulo) in destinos.items():
+
+            boton = ctk.CTkButton(
+                flujo,
+                text=titulo,
+                command=lambda d=destino: transicion(d)
+            )
+
+            boton.pack(side="left", padx=4)
+
+            botones[destino] = boton
+
+        selector.configure(
+            command=actualizar_botones
+        )
+
+        ctk.CTkButton(
+            cuerpo,
+            text="Cerrar",
+            command=ventana.destroy
+        ).pack(pady=8)
+
+        recargar()
+
     def cuadricula_horario_visual(self):
 
         from tkinter import StringVar, BooleanVar
@@ -5259,6 +6077,13 @@ class SistemaEscuelaConsola:
             "Cuadrícula semanal",
             "Consulta de la propuesta generada · sin publicar"
         )
+
+        self.ctk.CTkButton(
+            self.area,
+            text="Revisión y publicación de horarios",
+            command=self.publicacion_horarios_visual,
+            fg_color=self.colores["verde"]
+        ).pack(anchor="w", padx=25, pady=(0, 8))
 
         propuesta = getattr(
             self,
