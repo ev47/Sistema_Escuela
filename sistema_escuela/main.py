@@ -815,6 +815,458 @@ class SistemaEscuelaConsola:
     # INTERFAZ GRÁFICA ASIGNADOC
     # ========================================================
 
+    # ============================================================
+    # 4.1 A - AUTENTICACION INSTITUCIONAL
+    # ============================================================
+
+    @staticmethod
+    def generar_hash_clave(clave):
+
+        import hashlib
+        import secrets
+
+        if (
+            not isinstance(clave, str)
+            or not 15 <= len(clave) <= 128
+        ):
+            raise ValueError(
+                "La contraseña debe tener entre 15 y 128 caracteres."
+            )
+
+        sal = secrets.token_bytes(16)
+
+        digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            clave.encode("utf-8"),
+            sal,
+            600000
+        )
+
+        return f"pbkdf2_sha256$600000${sal.hex()}${digest.hex()}"
+
+
+    @staticmethod
+    def verificar_hash_clave(clave, almacenado):
+
+        import hashlib
+        import hmac
+
+        valido = False
+        sal = bytes(16)
+        esperado = bytes(32)
+
+        if isinstance(almacenado, str):
+
+            try:
+
+                algoritmo, rondas, sal_hex, digest_hex = (
+                    almacenado.split("$")
+                )
+
+                s = bytes.fromhex(sal_hex)
+                d = bytes.fromhex(digest_hex)
+
+                if (
+                    algoritmo == "pbkdf2_sha256"
+                    and rondas == "600000"
+                    and len(s) == 16
+                    and len(d) == 32
+                ):
+                    sal = s
+                    esperado = d
+                    valido = True
+
+            except ValueError:
+                pass
+
+        if (
+            not isinstance(clave, str)
+            or not 1 <= len(clave) <= 128
+        ):
+            clave = ""
+            valido = False
+
+        calculado = hashlib.pbkdf2_hmac(
+            "sha256",
+            clave.encode("utf-8"),
+            sal,
+            600000
+        )
+
+        iguales = hmac.compare_digest(
+            calculado,
+            esperado
+        )
+
+        return valido and iguales
+
+
+    # ============================================================
+    # AUTENTICACION CONTRA ORACLE
+    # ============================================================
+
+    def autenticar_usuario(self, usuario, clave):
+
+        import re
+
+        usuario = str(usuario).strip().casefold()
+
+        if not re.fullmatch(
+            r"[a-z0-9._@-]{3,64}",
+            usuario
+        ):
+
+            self.verificar_hash_clave(clave, None)
+            return None
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+                    SELECT id,
+                           usuario,
+                           nombre,
+                           rol,
+                           clave_hash,
+                           estado,
+                           CASE
+                               WHEN bloqueado_hasta > SYSTIMESTAMP
+                               THEN 1
+                               ELSE 0
+                           END,
+                           CASE
+                               WHEN bloqueado_hasta IS NOT NULL
+                               AND bloqueado_hasta <= SYSTIMESTAMP
+                               THEN 0
+                               ELSE NVL(intentos_fallidos, 0)
+                           END
+                    FROM usuarios_sistema
+                    WHERE usuario = :u
+                    FOR UPDATE
+                """, u=usuario)
+
+                fila = cur.fetchone()
+
+                if fila is None:
+
+                    self.verificar_hash_clave(clave, None)
+                    return None
+
+                (
+                    i,
+                    u,
+                    nombre,
+                    rol,
+                    almacenado,
+                    estado,
+                    bloqueado,
+                    fallos
+                ) = fila
+
+                if estado != "ACTIVO" or bloqueado:
+
+                    self.verificar_hash_clave(clave, None)
+                    return None
+
+                if not self.verificar_hash_clave(
+                    clave,
+                    almacenado
+                ):
+
+                    fallos = min(int(fallos) + 1, 5)
+
+                    cur.execute("""
+                        UPDATE usuarios_sistema
+                        SET intentos_fallidos = :f,
+                            bloqueado_hasta = CASE
+                                WHEN :f >= 5
+                                THEN SYSTIMESTAMP
+                                    + NUMTODSINTERVAL(10, 'MINUTE')
+                                ELSE NULL
+                            END
+                        WHERE id = :i
+                    """, f=fallos, i=i)
+
+                    return None
+
+                cur.execute("""
+                    UPDATE usuarios_sistema
+                    SET intentos_fallidos = 0,
+                        bloqueado_hasta = NULL,
+                        ultimo_acceso = SYSTIMESTAMP
+                    WHERE id = :i
+                """, i=i)
+
+        # No conservar la contraseña o su hash en la sesión.
+
+        return dict(
+            id=int(i),
+            usuario=u,
+            nombre=nombre,
+            rol=rol
+        )
+
+
+    # ============================================================
+    # CONTROL INICIAL DE SESION
+    # ============================================================
+
+    def habilitar_sesion_inicial(self, principal):
+
+        # Los perfiles de consulta se habilitarán en el bloque RBAC.
+
+        if not principal or principal.get("rol") not in (
+            "ADMINISTRADOR",
+            "JEFE_HORARIOS"
+        ):
+            return False
+
+        self._sesion_usuario = dict(principal)
+
+        return True
+
+
+    def iniciar_sesion_consola(self):
+
+        from getpass import getpass
+
+        self._sesion_usuario = None
+
+        print("AsignaDoc · Inicio de sesión institucional")
+
+        for _ in range(5):
+
+            usuario = input(
+                "Usuario (Enter = salir): "
+            ).strip()
+
+            if not usuario:
+                return False
+
+            clave = getpass("Contraseña: ")
+
+            try:
+
+                principal = self.autenticar_usuario(
+                    usuario,
+                    clave
+                )
+
+            except Exception:
+
+                print(
+                    "Autenticación no disponible. "
+                    "Revise la migración Oracle."
+                )
+
+                return False
+
+            finally:
+
+                clave = None
+
+            if self.habilitar_sesion_inicial(principal):
+
+                print("Sesión iniciada.")
+                return True
+
+            print(
+                "Credenciales inválidas o perfil no habilitado."
+            )
+
+        return False
+
+
+    # ============================================================
+    # PANTALLA DE INICIO DE SESION
+    # ============================================================
+
+    def iniciar_sesion_visual(self):
+
+        from tkinter import IntVar
+
+        self._sesion_usuario = None
+
+        ctk = self.ctk
+
+        resultado = IntVar(
+            master=self.ventana,
+            value=0
+        )
+
+        panel = ctk.CTkFrame(
+            self.ventana,
+            fg_color="#FFFFFF",
+            corner_radius=16
+        )
+
+        panel.place(
+            relx=0.5,
+            rely=0.5,
+            anchor="center"
+        )
+
+        ctk.CTkLabel(
+            panel,
+            text="AsignaDoc",
+            font=("Arial", 32, "bold"),
+            text_color=self.colores["texto"]
+        ).pack(
+            pady=(26, 6),
+            padx=40
+        )
+
+        ctk.CTkLabel(
+            panel,
+            text="Instituto Técnico Primero de Mayo",
+            font=("Arial", 16),
+            text_color=self.colores["gris"]
+        ).pack(
+            padx=30,
+            pady=(0, 6)
+        )
+
+        ctk.CTkLabel(
+            panel,
+            text="Inicio de sesión institucional"
+        ).pack(
+            pady=(0, 18)
+        )
+
+        usuario = ctk.CTkEntry(
+            panel,
+            width=340,
+            placeholder_text="Usuario"
+        )
+
+        usuario.pack(
+            padx=35,
+            pady=8
+        )
+
+        clave = ctk.CTkEntry(
+            panel,
+            width=340,
+            placeholder_text="Contraseña",
+            show="*"
+        )
+
+        clave.pack(
+            padx=35,
+            pady=8
+        )
+
+        estado = ctk.CTkLabel(
+            panel,
+            text="",
+            wraplength=340,
+            justify="left"
+        )
+
+        estado.pack(
+            padx=35,
+            pady=8
+        )
+
+        def entrar(_=None):
+
+            if boton.cget("state") == "disabled":
+                return
+
+            boton.configure(state="disabled")
+
+            estado.configure(
+                text="Verificando credenciales..."
+            )
+
+            self.ventana.update_idletasks()
+
+            secreto = clave.get()
+            clave.delete(0, "end")
+
+            try:
+
+                principal = self.autenticar_usuario(
+                    usuario.get(),
+                    secreto
+                )
+
+                if self.habilitar_sesion_inicial(principal):
+
+                    resultado.set(1)
+
+                else:
+
+                    estado.configure(
+                        text="Credenciales inválidas "
+                             "o perfil no habilitado."
+                    )
+
+            except Exception:
+
+                estado.configure(
+                    text="Autenticación no disponible. "
+                         "Revise la migración Oracle."
+                )
+
+            finally:
+
+                secreto = None
+
+                boton.configure(state="normal")
+
+        boton = ctk.CTkButton(
+            panel,
+            text="Iniciar sesión",
+            width=340,
+            fg_color=self.colores["verde"],
+            command=entrar
+        )
+
+        boton.pack(
+            padx=35,
+            pady=8
+        )
+
+        ctk.CTkButton(
+            panel,
+            text="Salir",
+            width=340,
+            fg_color="transparent",
+            text_color=self.colores["texto"],
+            command=lambda: resultado.set(-1)
+        ).pack(
+            pady=(0, 24)
+        )
+
+        usuario.bind("<Return>", entrar)
+        clave.bind("<Return>", entrar)
+
+        self.ventana.protocol(
+            "WM_DELETE_WINDOW",
+            lambda: resultado.set(-1)
+        )
+
+        usuario.focus_set()
+
+        try:
+
+            self.ventana.wait_variable(resultado)
+
+            return resultado.get() == 1
+
+        finally:
+
+            panel.destroy()
+
+            self.ventana.protocol(
+                "WM_DELETE_WINDOW",
+                self.cerrar_interfaz
+            )
+
     def iniciar_interfaz(self):
 
         import customtkinter as ctk
@@ -850,7 +1302,18 @@ class SistemaEscuelaConsola:
             self.cerrar_interfaz
         )
 
+        if not self.iniciar_sesion_visual():
+            self.ventana.destroy()
+            return
+
         self.crear_menu_visual()
+
+        self.ctk.CTkLabel(
+            self.sidebar,
+            text="Sesión: " + self._sesion_usuario["nombre"],
+            text_color="#FFFFFF",
+            wraplength=225
+        ).pack(side="bottom", padx=12, pady=5)
 
         self.area = ctk.CTkScrollableFrame(
             self.ventana,
@@ -14155,6 +14618,8 @@ def main() -> int:
         sistema = SistemaEscuelaConsola(repo)
 
         if "--consola" in sys.argv:
+            if not sistema.iniciar_sesion_consola():
+                return 1
             sistema.menu_principal()
         else:
             sistema.iniciar_interfaz()
