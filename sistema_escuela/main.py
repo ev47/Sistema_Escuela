@@ -931,7 +931,7 @@ class SistemaEscuelaConsola:
                            nombre,
                            rol,
                            clave_hash,
-                           estado,
+                           estado, debe_cambiar_clave,
                            CASE
                                WHEN bloqueado_hasta > SYSTIMESTAMP
                                THEN 1
@@ -961,7 +961,7 @@ class SistemaEscuelaConsola:
                     nombre,
                     rol,
                     almacenado,
-                    estado,
+                    estado, debe_cambiar,
                     bloqueado,
                     fallos
                 ) = fila
@@ -1006,7 +1006,7 @@ class SistemaEscuelaConsola:
             id=int(i),
             usuario=u,
             nombre=nombre,
-            rol=rol
+            rol=rol, debe_cambiar_clave=bool(debe_cambiar)
         )
 
 
@@ -1018,6 +1018,8 @@ class SistemaEscuelaConsola:
 
         # Los perfiles de consulta se habilitarán en el bloque RBAC.
 
+        if principal and principal.get("debe_cambiar_clave", True):
+            return False
         if not principal or principal.get("rol") not in (
             "ADMINISTRADOR",
             "JEFE_HORARIOS"
@@ -1054,6 +1056,8 @@ class SistemaEscuelaConsola:
                     usuario,
                     clave
                 )
+                if principal and principal.get("debe_cambiar_clave"):
+                    principal = self.cambio_clave_ingreso_consola(principal, clave)
 
             except Exception:
 
@@ -1193,6 +1197,8 @@ class SistemaEscuelaConsola:
                     usuario.get(),
                     secreto
                 )
+                if principal and principal.get("debe_cambiar_clave"):
+                    principal = self.cambio_clave_ingreso_visual(principal, secreto)
 
                 if self.habilitar_sesion_inicial(principal):
 
@@ -1387,6 +1393,15 @@ class SistemaEscuelaConsola:
             ("Historial de validaciones", self.menu_historial),
             ("Excel y archivos JSON", self.menu_archivos)
         ]
+        opciones.append(
+            ("Cambiar mi contraseña", self.cambiar_mi_clave_visual)
+        )
+
+        if (getattr(self, "_sesion_usuario", None) or {}).get("rol") == "ADMINISTRADOR":
+
+            opciones.append(
+                ("Usuarios institucionales", self.gestion_usuarios_visual)
+            )
 
         for texto, accion in opciones:
 
@@ -14600,6 +14615,954 @@ class SistemaEscuelaConsola:
             print(
                 "Regrese al menú principal "
                 "y elija 2 para editar o guardar."
+            )
+
+    # ============================================================
+    # 4.1 B - ADMINISTRACION DE USUARIOS
+    # ============================================================
+
+    def comprobar_admin_usuarios(self, cur):
+
+        sesion = getattr(self, "_sesion_usuario", None)
+
+        if not sesion or sesion.get("rol") != "ADMINISTRADOR":
+            raise PermissionError(
+                "Se requiere un administrador autenticado."
+            )
+
+        cur.execute("""
+            SELECT rol, estado, debe_cambiar_clave
+            FROM usuarios_sistema
+            WHERE id = :i
+        """, i=sesion["id"])
+
+        if cur.fetchone() != ("ADMINISTRADOR", "ACTIVO", 0):
+
+            raise PermissionError(
+                "La cuenta administrativa ya no está habilitada."
+            )
+
+        return sesion["id"]
+
+
+    def registrar_evento_usuario(self, cur, actor, objetivo, accion):
+
+        cur.execute("""
+            INSERT INTO usuarios_eventos (
+                actor_id,
+                usuario_id,
+                accion,
+                fecha_evento
+            )
+            VALUES (:a, :u, :t, SYSTIMESTAMP)
+        """, a=actor, u=objetivo, t=accion)
+
+
+    def listar_usuarios_institucionales(self):
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                self.comprobar_admin_usuarios(cur)
+
+                cur.execute("""
+                    SELECT id,
+                           usuario,
+                           nombre,
+                           correo,
+                           rol,
+                           estado,
+                           docente_id,
+                           debe_cambiar_clave,
+                           bloqueado_hasta
+                    FROM usuarios_sistema
+                    ORDER BY usuario
+                """)
+
+                usuarios = cur.fetchall()
+
+                cur.execute("""
+                    SELECT id, nombre
+                    FROM docentes
+                    ORDER BY nombre, id
+                """)
+
+                docentes = cur.fetchall()
+
+        return usuarios, docentes
+
+
+    # ============================================================
+    # CREACION Y MODIFICACION DE CUENTAS
+    # ============================================================
+
+    def guardar_usuario_institucional(
+        self,
+        datos,
+        identificador=None,
+        clave=None
+    ):
+
+        import re
+
+        u = str(datos["usuario"]).strip().casefold()
+        nombre = str(datos["nombre"]).strip()
+        correo = str(datos.get("correo") or "").strip()
+
+        rol = datos["rol"]
+        estado = datos["estado"]
+        docente = datos.get("docente_id")
+
+        roles = (
+            "ADMINISTRADOR",
+            "JEFE_HORARIOS",
+            "DIRECTOR",
+            "SECRETARIO",
+            "CONSEJERO",
+            "DOCENTE"
+        )
+
+        if not re.fullmatch(r"[a-z0-9._@-]{3,64}", u):
+            raise ValueError(
+                "Usuario: 3 a 64 caracteres, sin espacios."
+            )
+
+        if not 1 <= len(nombre) <= 120:
+            raise ValueError("Nombre: 1 a 120 caracteres.")
+
+        if correo and (
+            len(correo) > 254
+            or not re.fullmatch(
+                r"[^@\s]+@[^@\s]+\.[^@\s]+",
+                correo
+            )
+        ):
+            raise ValueError("Correo electrónico inválido.")
+
+        if rol not in roles or estado not in ("ACTIVO", "INACTIVO"):
+            raise ValueError("Rol o estado inválido.")
+
+        if rol == "DOCENTE" and (
+            type(docente) is not int or docente <= 0
+        ):
+            raise ValueError(
+                "Vincule una cuenta docente al catálogo institucional."
+            )
+
+        if rol != "DOCENTE":
+            docente = None
+
+        h = (
+            self.generar_hash_clave(clave)
+            if identificador is None
+            else None
+        )
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                # Evitar modificaciones administrativas concurrentes.
+
+                cur.execute("""
+                    LOCK TABLE usuarios_sistema
+                    IN SHARE ROW EXCLUSIVE MODE NOWAIT
+                """)
+
+                actor = self.comprobar_admin_usuarios(cur)
+
+                if docente is not None:
+
+                    cur.execute("""
+                        SELECT id FROM docentes WHERE id = :d
+                    """, d=docente)
+
+                    if cur.fetchone() is None:
+                        raise ValueError(
+                            "El docente ya no existe en Oracle."
+                        )
+
+                if identificador is None:
+
+                    cur.execute("""
+                        SELECT id FROM usuarios_sistema
+                        WHERE usuario = :u
+                    """, u=u)
+
+                    if cur.fetchone() is not None:
+                        raise ValueError(
+                            "El nombre de usuario ya existe."
+                        )
+
+                    cur.execute("""
+                        INSERT INTO usuarios_sistema (
+                            usuario,
+                            nombre,
+                            correo,
+                            rol,
+                            estado,
+                            docente_id,
+                            clave_hash,
+                            debe_cambiar_clave,
+                            intentos_fallidos
+                        )
+                        VALUES (
+                            :u, :n, :c, :r, :e, :d, :h, 1, 0
+                        )
+                    """,
+                        u=u,
+                        n=nombre,
+                        c=correo or None,
+                        r=rol,
+                        e=estado,
+                        d=docente,
+                        h=h
+                    )
+
+                    cur.execute("""
+                        SELECT id FROM usuarios_sistema
+                        WHERE usuario = :u
+                    """, u=u)
+
+                    identificador = cur.fetchone()[0]
+
+                    accion = "CREAR"
+
+                else:
+
+                    cur.execute("""
+                        SELECT usuario, rol, estado
+                        FROM usuarios_sistema
+                        WHERE id = :i
+                        FOR UPDATE
+                    """, i=identificador)
+
+                    anterior = cur.fetchone()
+
+                    if anterior is None:
+                        raise ValueError("La cuenta ya no existe.")
+
+                    if u != anterior[0]:
+                        raise ValueError(
+                            "No se permite cambiar el identificador de usuario."
+                        )
+
+                    if identificador == actor and (
+                        rol != "ADMINISTRADOR"
+                        or estado != "ACTIVO"
+                    ):
+                        raise PermissionError(
+                            "No puede desactivar ni degradar su propia cuenta."
+                        )
+
+                    if anterior[1:] == ("ADMINISTRADOR", "ACTIVO") and (
+                        rol != "ADMINISTRADOR"
+                        or estado != "ACTIVO"
+                    ):
+
+                        cur.execute("""
+                            SELECT COUNT(*)
+                            FROM usuarios_sistema
+                            WHERE rol = 'ADMINISTRADOR'
+                            AND estado = 'ACTIVO'
+                            AND id <> :i
+                        """, i=identificador)
+
+                        if cur.fetchone()[0] < 1:
+                            raise PermissionError(
+                                "Debe permanecer un administrador activo."
+                            )
+
+                    cur.execute("""
+                        UPDATE usuarios_sistema
+                        SET nombre = :n,
+                            correo = :c,
+                            rol = :r,
+                            estado = :e,
+                            docente_id = :d
+                        WHERE id = :i
+                    """,
+                        n=nombre,
+                        c=correo or None,
+                        r=rol,
+                        e=estado,
+                        d=docente,
+                        i=identificador
+                    )
+
+                    accion = "MODIFICAR"
+
+                self.registrar_evento_usuario(
+                    cur,
+                    actor,
+                    identificador,
+                    accion
+                )
+
+        return identificador
+
+
+    # ============================================================
+    # DESBLOQUEO Y RESTABLECIMIENTO
+    # ============================================================
+
+    def desbloquear_o_restaurar_usuario(
+        self,
+        identificador,
+        clave=None
+    ):
+
+        h = (
+            self.generar_hash_clave(clave)
+            if clave is not None
+            else None
+        )
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+                    LOCK TABLE usuarios_sistema
+                    IN SHARE ROW EXCLUSIVE MODE NOWAIT
+                """)
+
+                actor = self.comprobar_admin_usuarios(cur)
+
+                cur.execute("""
+                    SELECT id
+                    FROM usuarios_sistema
+                    WHERE id = :i
+                    FOR UPDATE
+                """, i=identificador)
+
+                if cur.fetchone() is None:
+                    raise ValueError("Cuenta inexistente.")
+
+                if h is not None:
+
+                    if actor == identificador:
+                        raise PermissionError(
+                            "Use Cambiar mi contraseña para su propia cuenta."
+                        )
+
+                    cur.execute("""
+                        UPDATE usuarios_sistema
+                        SET clave_hash = :h,
+                            debe_cambiar_clave = 1,
+                            intentos_fallidos = 0,
+                            bloqueado_hasta = NULL
+                        WHERE id = :i
+                    """, h=h, i=identificador)
+
+                    accion = "RESTABLECER_CLAVE"
+
+                else:
+
+                    cur.execute("""
+                        UPDATE usuarios_sistema
+                        SET intentos_fallidos = 0,
+                            bloqueado_hasta = NULL
+                        WHERE id = :i
+                    """, i=identificador)
+
+                    accion = "DESBLOQUEAR"
+
+                self.registrar_evento_usuario(
+                    cur,
+                    actor,
+                    identificador,
+                    accion
+                )
+
+
+    def cambiar_clave_propia(self, principal, antigua, nueva):
+
+        if nueva == antigua:
+            raise ValueError(
+                "La nueva contraseña debe ser diferente."
+            )
+
+        h = self.generar_hash_clave(nueva)
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                cur.execute("""
+                    SELECT usuario,
+                           nombre,
+                           rol,
+                           clave_hash,
+                           estado,
+                           CASE
+                               WHEN bloqueado_hasta > SYSTIMESTAMP
+                               THEN 1 ELSE 0
+                           END
+                    FROM usuarios_sistema
+                    WHERE id = :i
+                    FOR UPDATE
+                """, i=principal["id"])
+
+                fila = cur.fetchone()
+
+                if (
+                    not fila
+                    or fila[4] != "ACTIVO"
+                    or fila[5]
+                    or not self.verificar_hash_clave(antigua, fila[3])
+                ):
+                    raise PermissionError(
+                        "La identidad o la contraseña ya no es válida."
+                    )
+
+                cur.execute("""
+                    UPDATE usuarios_sistema
+                    SET clave_hash = :h,
+                        debe_cambiar_clave = 0,
+                        intentos_fallidos = 0,
+                        bloqueado_hasta = NULL
+                    WHERE id = :i
+                """, h=h, i=principal["id"])
+
+                self.registrar_evento_usuario(
+                    cur,
+                    principal["id"],
+                    principal["id"],
+                    "CAMBIO_CLAVE"
+                )
+
+        return dict(
+            id=principal["id"],
+            usuario=fila[0],
+            nombre=fila[1],
+            rol=fila[2],
+            debe_cambiar_clave=False
+        )
+
+
+    def cambio_clave_ingreso_visual(self, principal, antigua):
+
+        from tkinter import simpledialog
+
+        nueva = simpledialog.askstring(
+            "Cambiar contraseña",
+            "Nueva contraseña (15 a 128 caracteres):",
+            show="*",
+            parent=self.ventana
+        )
+
+        if nueva is None:
+            return None
+
+        repetir = simpledialog.askstring(
+            "Confirmar contraseña",
+            "Repita la nueva contraseña:",
+            show="*",
+            parent=self.ventana
+        )
+
+        if nueva != repetir:
+
+            self.messagebox.showwarning(
+                "Contraseña",
+                "Las contraseñas no coinciden.",
+                parent=self.ventana
+            )
+
+            return None
+
+        try:
+
+            return self.cambiar_clave_propia(
+                principal,
+                antigua,
+                nueva
+            )
+
+        except (ValueError, PermissionError) as error:
+
+            self.messagebox.showwarning(
+                "Contraseña",
+                str(error),
+                parent=self.ventana
+            )
+
+            return None
+
+        except Exception:
+
+            self.messagebox.showerror(
+                "Contraseña",
+                "No se completó el cambio en Oracle.",
+                parent=self.ventana
+            )
+
+            return None
+
+
+    def cambio_clave_ingreso_consola(self, principal, antigua):
+
+        from getpass import getpass
+
+        nueva = getpass(
+            "Nueva contraseña (15 a 128 caracteres): "
+        )
+
+        if nueva != getpass("Confirme la nueva contraseña: "):
+
+            print("Las contraseñas no coinciden.")
+            return None
+
+        try:
+
+            return self.cambiar_clave_propia(
+                principal,
+                antigua,
+                nueva
+            )
+
+        except (ValueError, PermissionError) as error:
+
+            print(str(error))
+            return None
+
+
+    def cambiar_mi_clave_visual(self):
+
+        from tkinter import simpledialog
+
+        sesion = getattr(self, "_sesion_usuario", None)
+
+        if not sesion:
+            return
+
+        antigua = simpledialog.askstring(
+            "Cambiar mi contraseña",
+            "Contraseña actual:",
+            show="*",
+            parent=self.ventana
+        )
+
+        if antigua is None:
+            return
+
+        try:
+
+            principal = self.autenticar_usuario(
+                sesion["usuario"],
+                antigua
+            )
+
+            if not principal or principal["id"] != sesion["id"]:
+
+                self.messagebox.showwarning(
+                    "Contraseña",
+                    "Identidad no verificada.",
+                    parent=self.ventana
+                )
+
+                return
+
+            nueva_sesion = self.cambio_clave_ingreso_visual(
+                principal,
+                antigua
+            )
+
+            if nueva_sesion:
+
+                if not self.habilitar_sesion_inicial(nueva_sesion):
+
+                    self._sesion_usuario = None
+
+                    self.ventana.destroy()
+                    return
+
+                self.messagebox.showinfo(
+                    "Contraseña",
+                    "Contraseña actualizada.",
+                    parent=self.ventana
+                )
+
+        except Exception:
+
+            self.messagebox.showerror(
+                "Contraseña",
+                "No se completó la verificación.",
+                parent=self.ventana
+            )
+
+
+    # ============================================================
+    # INTERFAZ DE ADMINISTRACION DE CUENTAS
+    # ============================================================
+
+    def gestion_usuarios_visual(self):
+
+        from tkinter import StringVar
+
+        ctk = self.ctk
+
+        try:
+
+            self.listar_usuarios_institucionales()
+
+        except Exception:
+
+            self.messagebox.showerror(
+                "Usuarios",
+                "Acceso no autorizado o migración pendiente.",
+                parent=self.ventana
+            )
+
+            return
+
+        ventana = ctk.CTkToplevel(self.ventana)
+
+        ventana.title("AsignaDoc · Usuarios institucionales")
+        ventana.geometry("850x760")
+        ventana.transient(self.ventana)
+
+        panel = ctk.CTkScrollableFrame(ventana)
+
+        panel.pack(
+            fill="both",
+            expand=True,
+            padx=15,
+            pady=15
+        )
+
+        mapa = {}
+        catalogo = {"Sin vincular": None}
+
+        rol = StringVar(master=ventana, value="DOCENTE")
+        estado = StringVar(master=ventana, value="ACTIVO")
+        d_var = StringVar(master=ventana, value="Sin vincular")
+        seleccion = StringVar(master=ventana, value="Nueva cuenta")
+
+        def rotulo(t):
+
+            ctk.CTkLabel(
+                panel,
+                text=t
+            ).pack(
+                anchor="w",
+                padx=12,
+                pady=(7, 2)
+            )
+
+        def entrada(t, secreto=False):
+
+            rotulo(t)
+
+            w = ctk.CTkEntry(
+                panel,
+                show="*" if secreto else ""
+            )
+
+            w.pack(fill="x", padx=12, pady=2)
+
+            return w
+
+        def opciones(t, var, valores):
+
+            rotulo(t)
+
+            w = ctk.CTkOptionMenu(
+                panel,
+                variable=var,
+                values=valores
+            )
+
+            w.pack(fill="x", padx=12, pady=2)
+
+            return w
+
+        selector = opciones(
+            "Cuenta",
+            seleccion,
+            ["Nueva cuenta"]
+        )
+
+        usuario = entrada("Usuario")
+        nombre = entrada("Nombre completo")
+        correo = entrada("Correo electrónico")
+
+        opciones("Rol", rol, [
+            "ADMINISTRADOR",
+            "JEFE_HORARIOS",
+            "DIRECTOR",
+            "SECRETARIO",
+            "CONSEJERO",
+            "DOCENTE"
+        ])
+
+        opciones("Estado", estado, [
+            "ACTIVO",
+            "INACTIVO"
+        ])
+
+        docente_selector = opciones(
+            "Docente vinculado",
+            d_var,
+            ["Sin vincular"]
+        )
+
+        clave = entrada(
+            "Contraseña inicial / restablecimiento",
+            True
+        )
+
+        repetir = entrada(
+            "Confirmar contraseña",
+            True
+        )
+
+        estado_texto = ctk.CTkLabel(
+            panel,
+            text="",
+            wraplength=750,
+            justify="left"
+        )
+
+        estado_texto.pack(
+            anchor="w",
+            padx=12,
+            pady=10
+        )
+
+        def escribir(w, v):
+
+            w.configure(state="normal")
+            w.delete(0, "end")
+
+            if v is not None:
+                w.insert(0, str(v))
+
+        def cargar(_=None):
+
+            f = mapa.get(seleccion.get())
+
+            for w in (usuario, nombre, correo, clave, repetir):
+                escribir(w, "")
+
+            if f is None:
+
+                rol.set("DOCENTE")
+                estado.set("ACTIVO")
+                d_var.set("Sin vincular")
+
+                estado_texto.configure(
+                    text="Nueva cuenta. La contraseña deberá cambiarse al ingresar."
+                )
+
+            else:
+
+                escribir(usuario, f[1])
+                usuario.configure(state="disabled")
+
+                escribir(nombre, f[2])
+                escribir(correo, f[3])
+
+                rol.set(f[4])
+                estado.set(f[5])
+
+                d_var.set(
+                    next(
+                        (k for k, v in catalogo.items() if v == f[6]),
+                        "Sin vincular"
+                    )
+                )
+
+                estado_texto.configure(
+                    text=(
+                        ("Cambio de contraseña pendiente. " if f[7] else "")
+                        + (
+                            f"Bloqueo registrado hasta: {f[8]}"
+                            if f[8]
+                            else "Sin bloqueo registrado."
+                        )
+                    )
+                )
+
+        def recargar(id_elegido=None):
+
+            us, ds = self.listar_usuarios_institucionales()
+
+            mapa.clear()
+
+            mapa.update({
+                f"{f[1]} · {f[4]} · {f[5]}": f
+                for f in us
+            })
+
+            catalogo.clear()
+
+            catalogo["Sin vincular"] = None
+
+            catalogo.update({
+                f"{n} · ID {i}": i
+                for i, n in ds
+            })
+
+            selector.configure(
+                values=["Nueva cuenta"] + list(mapa)
+            )
+
+            docente_selector.configure(
+                values=list(catalogo)
+            )
+
+            seleccion.set(
+                next(
+                    (k for k, f in mapa.items() if f[0] == id_elegido),
+                    "Nueva cuenta"
+                )
+            )
+
+            cargar()
+
+        def secreto():
+
+            a, b = clave.get(), repetir.get()
+
+            if a != b:
+                raise ValueError(
+                    "Las contraseñas no coinciden."
+                )
+
+            return a
+
+        def operar(accion):
+
+            f = mapa.get(seleccion.get())
+            i = f[0] if f else None
+
+            try:
+
+                if accion == "guardar":
+
+                    if i is not None and (
+                        clave.get() or repetir.get()
+                    ):
+                        raise ValueError(
+                            "Para cambiar una clave use Restablecer contraseña."
+                        )
+
+                    datos = dict(
+                        usuario=usuario.get(),
+                        nombre=nombre.get(),
+                        correo=correo.get(),
+                        rol=rol.get(),
+                        estado=estado.get(),
+                        docente_id=catalogo.get(d_var.get())
+                    )
+
+                    i = self.guardar_usuario_institucional(
+                        datos,
+                        i,
+                        secreto() if i is None else None
+                    )
+
+                else:
+
+                    if i is None:
+                        raise ValueError(
+                            "Seleccione una cuenta existente."
+                        )
+
+                    if accion == "restablecer":
+
+                        if not self.messagebox.askyesno(
+                            "Restablecer contraseña",
+                            "¿Invalidar la contraseña anterior?",
+                            parent=ventana
+                        ):
+                            return
+
+                        self.desbloquear_o_restaurar_usuario(
+                            i,
+                            secreto()
+                        )
+
+                    else:
+
+                        self.desbloquear_o_restaurar_usuario(i)
+
+                recargar(i)
+
+                self.messagebox.showinfo(
+                    "Usuarios",
+                    "Operación confirmada en Oracle.",
+                    parent=ventana
+                )
+
+            except (ValueError, PermissionError) as error:
+
+                self.messagebox.showwarning(
+                    "Usuarios",
+                    str(error),
+                    parent=ventana
+                )
+
+            except Exception:
+
+                self.messagebox.showerror(
+                    "Usuarios",
+                    "No se pudo completar la operación. Verifique Oracle.",
+                    parent=ventana
+                )
+
+            finally:
+
+                clave.delete(0, "end")
+                repetir.delete(0, "end")
+
+        selector.configure(command=cargar)
+
+        for t, a in (
+            ("Guardar cuenta", "guardar"),
+            ("Restablecer contraseña", "restablecer"),
+            ("Desbloquear cuenta", "desbloquear")
+        ):
+
+            ctk.CTkButton(
+                panel,
+                text=t,
+                command=lambda x=a: operar(x)
+            ).pack(
+                fill="x",
+                padx=12,
+                pady=4
+            )
+
+        ctk.CTkButton(
+            panel,
+            text="Cerrar",
+            command=ventana.destroy
+        ).pack(pady=10)
+
+        try:
+
+            recargar()
+
+        except Exception:
+
+            ventana.destroy()
+
+            self.messagebox.showerror(
+                "Usuarios",
+                "No se pudieron cargar las cuentas.",
+                parent=self.ventana
             )
 
 
