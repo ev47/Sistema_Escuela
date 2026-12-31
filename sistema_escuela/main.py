@@ -1435,7 +1435,7 @@ class SistemaEscuelaConsola:
             ("Docentes y materias", self.menu_docentes),
             ("Grupos y jornadas", self.menu_grupos),
             ("Historial de validaciones", self.menu_historial),
-            ("Excel y archivos JSON", self.menu_archivos)
+            ("PDF, Excel y JSON", self.menu_archivos)
         ]
         opciones.append(
             ("Cambiar mi contraseña", self.cambiar_mi_clave_visual)
@@ -14614,9 +14614,13 @@ class SistemaEscuelaConsola:
     def menu_archivos(self):
 
         self.menu(
-            "EXCEL Y ARCHIVOS JSON",
+            "PDF, EXCEL Y ARCHIVOS JSON",
 
             [
+                (
+                    "Exportar PDF de horarios oficiales",
+                    self.exportar_pdf_oficial_visual
+                ),
                 (
                     "Exportar horario guardado a Excel",
                     self.exportar_excel
@@ -15984,6 +15988,11 @@ class SistemaEscuelaConsola:
                 filas.append(
                     dict(
                         dia=f["dia"],
+                        jornada_id=f["jornada_id"],
+                        grupo_id=f["grupo_id"],
+                        docente_id=docente_id,
+                        franja_inicio=f["franja_inicio"],
+                        duracion=f["duracion"],
                         inicio=f["inicio_min"],
                         fin=f["fin_min"],
                         turno=G[f["grupo_id"]]["turno"],
@@ -16006,6 +16015,13 @@ class SistemaEscuelaConsola:
         return dict(
             anio=entrada["anio"],
             version=v["version"],
+            periodo_id=v["periodo_id"],
+            huella=v["huella_propuesta"],
+            rol=p["rol"],
+            usuario_id=p["id"],
+            docente_id=p["docente_id"],
+            version_sesion=p["version_sesion"],
+            franjas=entrada["franjas"],
             filas=filas
         )
 
@@ -16275,6 +16291,14 @@ class SistemaEscuelaConsola:
             text="Cambiar mi contraseña",
             command=self.cambiar_mi_clave_visual
         ).pack(side="left")
+
+        ctk.CTkButton(
+            pie,
+            text="Exportar PDF oficial",
+            command=lambda: self.exportar_pdf_oficial_visual(
+                mapa.get(seleccion.get())
+            )
+        ).pack(side="left", padx=10)
 
         ctk.CTkButton(
             pie,
@@ -16626,6 +16650,990 @@ class SistemaEscuelaConsola:
                 for fila in filas
             ]
         )
+
+
+
+    # ============================================================
+    # 4.3 - EXPORTACION PDF DE HORARIOS OFICIALES
+    # ============================================================
+
+    def opciones_pdf_oficial(self, v, tipo):
+
+        if v["rol"] == "DOCENTE" and tipo != "DOCENTE":
+            return {}
+
+        opciones = {}
+
+        for f in v["filas"]:
+
+            if tipo == "DOCENTE":
+
+                i = f["docente_id"]
+
+                if (
+                    v["rol"] == "DOCENTE"
+                    and i != v["docente_id"]
+                ):
+                    continue
+
+                opciones[i] = f["docente"]
+
+            elif tipo == "GRUPO":
+
+                opciones[f["grupo_id"]] = (
+                    f["grupo"] + " · " + f["turno"]
+                )
+
+            elif tipo in (
+                "DOCENTES_JORNADA",
+                "GRUPOS_JORNADA"
+            ):
+
+                opciones[f["jornada_id"]] = f["turno"]
+
+        return opciones
+
+
+    # ============================================================
+    # ORGANIZACION DE REPORTES
+    # ============================================================
+
+    def paginas_pdf_oficial(self, v, tipo, objetivo):
+
+        opciones = self.opciones_pdf_oficial(v, tipo)
+
+        if objetivo not in opciones:
+
+            raise PermissionError(
+                "Selección sin asignaciones autorizadas."
+            )
+
+        por_docente = tipo in (
+            "DOCENTE", "DOCENTES_JORNADA"
+        )
+
+        campo = (
+            "docente_id" if por_docente else "grupo_id"
+        )
+
+        paginas = {}
+
+        for f in v["filas"]:
+
+            if (
+                v["rol"] == "DOCENTE"
+                and f["docente_id"] != v["docente_id"]
+            ):
+                continue
+
+            if (
+                tipo in ("DOCENTE", "GRUPO")
+                and f[campo] != objetivo
+            ):
+                continue
+
+            if (
+                tipo in (
+                    "DOCENTES_JORNADA",
+                    "GRUPOS_JORNADA"
+                )
+                and f["jornada_id"] != objetivo
+            ):
+                continue
+
+            k = (f[campo], f["jornada_id"])
+
+            paginas.setdefault(
+                k,
+                dict(
+                    nombre=(
+                        f["docente"]
+                        if por_docente else f["grupo"]
+                    ),
+                    turno=f["turno"],
+                    jornada_id=f["jornada_id"],
+                    por_docente=por_docente,
+                    filas=[]
+                )
+            )["filas"].append(f)
+
+        if not paginas:
+            raise ValueError("No hay asignaciones que exportar.")
+
+        return sorted(
+            paginas.values(),
+            key=lambda x: (
+                x["nombre"].casefold(),
+                x["turno"]
+            )
+        )
+
+
+    # ============================================================
+    # GENERACION DEL DOCUMENTO INSTITUCIONAL
+    # ============================================================
+
+    def construir_pdf_oficial(
+        self,
+        v,
+        tipo,
+        objetivo,
+        logo=None
+    ):
+
+        from io import BytesIO
+        from xml.sax.saxutils import escape
+        from zoneinfo import ZoneInfo
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import letter, landscape
+        from reportlab.lib.styles import ParagraphStyle
+        from reportlab.platypus import (
+            SimpleDocTemplate,
+            Paragraph,
+            Table,
+            TableStyle,
+            PageBreak
+        )
+
+        paginas = self.paginas_pdf_oficial(
+            v, tipo, objetivo
+        )
+
+        salida = BytesIO()
+
+        ancho, alto = landscape(letter)
+
+        fecha = datetime.now(
+            ZoneInfo("America/Tegucigalpa")
+        ).strftime("%d/%m/%Y %H:%M")
+
+        documento = SimpleDocTemplate(
+            salida,
+            pagesize=(ancho, alto),
+            leftMargin=30,
+            rightMargin=30,
+            topMargin=66,
+            bottomMargin=76,
+            title=f"AsignaDoc - Horarios oficiales {v['anio']}",
+            author="Instituto Técnico Primero de Mayo"
+        )
+
+        azul = colors.HexColor("#15334C")
+        verde = colors.HexColor("#087F79")
+        gris = colors.HexColor("#64748B")
+
+        titulo = ParagraphStyle(
+            "TituloHorario",
+            fontName="Helvetica-Bold",
+            fontSize=16,
+            leading=19,
+            textColor=azul
+        )
+
+        texto = ParagraphStyle(
+            "CeldaHorario",
+            fontName="Helvetica",
+            fontSize=8,
+            leading=10,
+            textColor=azul,
+            splitLongWords=True
+        )
+
+        cabecera = ParagraphStyle(
+            "CabeceraHorario",
+            parent=texto,
+            fontName="Helvetica-Bold",
+            textColor=colors.white,
+            alignment=1
+        )
+
+        def seguro(x):
+            return escape(" ".join(str(x).split()))
+
+        def hora(n):
+            return f"{int(n)//60:02d}:{int(n)%60:02d}"
+
+
+        # ENCABEZADO Y PIE INSTITUCIONAL
+
+        def pie(c, doc):
+
+            c.saveState()
+
+            c.setFillColor(azul)
+
+            c.rect(
+                0, alto-49, ancho, 49,
+                stroke=0,
+                fill=1
+            )
+
+            x = 30
+
+            if logo:
+
+                c.drawImage(
+                    str(logo),
+                    30,
+                    alto-44,
+                    width=37,
+                    height=37,
+                    preserveAspectRatio=True,
+                    anchor="c",
+                    mask="auto"
+                )
+
+                x = 77
+
+            c.setFillColor(colors.white)
+
+            c.setFont("Helvetica-Bold", 13)
+
+            c.drawString(
+                x,
+                alto-21,
+                "INSTITUTO TÉCNICO PRIMERO DE MAYO"
+            )
+
+            c.setFont("Helvetica", 9)
+
+            c.drawString(
+                x,
+                alto-36,
+                f"AsignaDoc 2.0 | Año lectivo {v['anio']} "
+                f"| Versión {v['version']} | PUBLICADO"
+            )
+
+            c.setStrokeColor(gris)
+            c.setFillColor(azul)
+            c.setFont("Helvetica", 8)
+
+            for x, cargo in (
+                (100, "Dirección"),
+                (ancho-280, "Secretaría")
+            ):
+
+                c.line(x, 35, x+180, 35)
+
+                c.drawCentredString(
+                    x+90, 23, cargo
+                )
+
+            c.setFillColor(gris)
+
+            c.drawString(
+                30,
+                8,
+                f"Generado: {fecha} (Honduras)"
+            )
+
+            c.drawRightString(
+                ancho-30,
+                8,
+                f"Página {doc.page}"
+            )
+
+            c.restoreState()
+
+
+        # ========================================================
+        # CONSTRUCCION DE CUADRICULAS SEMANALES
+        # ========================================================
+
+        historia = []
+
+        for indice, pagina in enumerate(paginas):
+
+            if indice:
+                historia.append(PageBreak())
+
+            j = pagina["jornada_id"]
+
+            franjas = sorted(
+                (n, ini, fin)
+                for (jj, n), (ini, fin, _)
+                in v["franjas"].items()
+                if jj == j
+            )
+
+            if not franjas:
+
+                raise RuntimeError(
+                    "La instantánea no contiene las franjas."
+                )
+
+            celdas = {}
+
+            for f in pagina["filas"]:
+
+                for n in range(
+                    f["franja_inicio"],
+                    f["franja_inicio"] + f["duracion"]
+                ):
+
+                    celdas.setdefault(
+                        (f["dia"], n), []
+                    ).append(f)
+
+            if any(
+                d not in DIAS
+                or n not in {x[0] for x in franjas}
+                for d, n in celdas
+            ):
+
+                raise RuntimeError(
+                    "Bloque con franjas inconsistentes."
+                )
+
+            tabla = [
+
+                [
+                    Paragraph(
+                        seguro(pagina["nombre"]),
+                        titulo
+                    )
+                ] + [""] * len(DIAS),
+
+                [
+                    Paragraph(
+                        seguro(pagina["turno"])
+                        + " · "
+                        + str(len(celdas))
+                        + " horas clase semanales en esta jornada",
+                        texto
+                    )
+                ] + [""] * len(DIAS),
+
+                [
+                    Paragraph("Franja", cabecera)
+                ] + [
+                    Paragraph(
+                        seguro(DIAS[d]),
+                        cabecera
+                    )
+                    for d in sorted(DIAS)
+                ]
+
+            ]
+
+            pausas = []
+            indices = {}
+            fin_anterior = None
+
+            for n, ini, fin in franjas:
+
+                # Insertar el recreo según los datos históricos.
+
+                if (
+                    fin_anterior is not None
+                    and ini > fin_anterior
+                ):
+
+                    pausas.append(len(tabla))
+
+                    tabla.append(
+                        [
+                            Paragraph(
+                                f"{hora(fin_anterior)} – {hora(ini)}",
+                                texto
+                            ),
+                            Paragraph(
+                                "Pausa / receso",
+                                texto
+                            )
+                        ] + [""] * (len(DIAS)-1)
+                    )
+
+                indices[n] = len(tabla)
+
+                fila = [
+
+                    Paragraph(
+                        f"<b>{n}.ª hora</b><br/>"
+                        f"{hora(ini)} – {hora(fin)}",
+                        texto
+                    )
+
+                ]
+
+                for d in sorted(DIAS):
+
+                    entradas = []
+
+                    for f in celdas.get((d, n), []):
+
+                        responsable = (
+                            f["grupo"]
+                            if pagina["por_docente"]
+                            else f["docente"]
+                        )
+
+                        entradas.append(
+                            "<b>"
+                            + seguro(f["materia"])
+                            + "</b><br/>"
+                            + seguro(responsable)
+                            + "<br/>"
+                            + seguro(f["espacio"])
+                        )
+
+                    fila.append(
+
+                        Paragraph(
+                            "<br/><br/>".join(entradas)
+                            or "—",
+                            texto
+                        )
+
+                    )
+
+                tabla.append(fila)
+
+                fin_anterior = fin
+
+
+            # ====================================================
+            # UNION VISUAL DE BLOQUES CONTINUOS
+            # ====================================================
+
+            spans = []
+
+            for columna, d in enumerate(
+                sorted(DIAS), 1
+            ):
+
+                comienzo = None
+                previo = None
+                fin_previo = None
+
+                for n, ini, fin in franjas:
+
+                    r = indices[n]
+
+                    actuales = celdas.get(
+                        (d, n), []
+                    )
+
+                    if (
+                        actuales
+                        and actuales == previo
+                        and ini == fin_previo
+                        and comienzo is not None
+                    ):
+
+                        tabla[r][columna] = ""
+
+                        spans.append(
+                            (columna, comienzo, r)
+                        )
+
+                    else:
+
+                        comienzo = r
+
+                    previo = actuales
+                    fin_previo = fin
+
+            uniones = {}
+
+            for col, inicio, fin in spans:
+
+                uniones[col, inicio] = fin
+
+
+            # ====================================================
+            # FORMATO VISUAL
+            # ====================================================
+
+            contenido = documento.width - 12
+
+            t = Table(
+                tabla,
+                colWidths=[84] + [
+                    (contenido-84)/len(DIAS)
+                ] * len(DIAS),
+                repeatRows=3,
+                hAlign="LEFT"
+            )
+
+            reglas = [
+
+                ("SPAN", (0,0), (-1,0)),
+
+                ("SPAN", (0,1), (-1,1)),
+
+                ("BACKGROUND", (0,2), (-1,2), verde),
+
+                ("VALIGN", (0,0), (-1,-1), "TOP"),
+
+                (
+                    "GRID",
+                    (0,0),
+                    (-1,-1),
+                    .35,
+                    colors.HexColor("#DCE5E8")
+                ),
+
+                ("TOPPADDING", (0,0), (-1,-1), 4),
+
+                ("BOTTOMPADDING", (0,0), (-1,-1), 4),
+
+                (
+                    "BACKGROUND",
+                    (0,3),
+                    (0,-1),
+                    colors.HexColor("#F4F7F8")
+                )
+
+            ]
+
+            for r in pausas:
+
+                reglas.extend([
+
+                    ("SPAN", (1,r), (-1,r)),
+
+                    (
+                        "BACKGROUND",
+                        (0,r),
+                        (-1,r),
+                        colors.HexColor("#E7F0EE")
+                    )
+
+                ])
+
+            for (col, inicio), fin in uniones.items():
+
+                reglas.append(
+                    ("SPAN", (col,inicio), (col,fin))
+                )
+
+            t.setStyle(TableStyle(reglas))
+
+            historia.append(t)
+
+        documento.build(
+            historia,
+            onFirstPage=pie,
+            onLaterPages=pie
+        )
+
+        return salida.getvalue()
+
+
+    # ============================================================
+    # EMISION PROTEGIDA Y GUARDADO DEL PDF
+    # ============================================================
+
+    def guardar_pdf_oficial(
+        self,
+        identificador,
+        tipo,
+        objetivo,
+        destino
+    ):
+
+        import os
+
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        # Leer nuevamente la publicación desde Oracle.
+
+        v = self.consultar_publicacion_rbac(
+            identificador
+        )
+
+        logo = os.environ.get(
+            "ASIGNADOC_LOGO"
+        ) or None
+
+        if logo and not Path(logo).is_file():
+
+            raise ValueError(
+                "No se encontró el logo institucional configurado."
+            )
+
+        datos = self.construir_pdf_oficial(
+            v, tipo, objetivo, logo
+        )
+
+        ruta = Path(destino)
+
+        if ruta.suffix.lower() != ".pdf":
+
+            raise ValueError(
+                "Seleccione un archivo con extensión .pdf."
+            )
+
+        conexion = self.conexion_academica()
+
+        # Revalidar autorización antes de emitir el archivo.
+
+        with self.repo.transaccion(escritura=True):
+
+            with conexion.cursor() as cur:
+
+                p = self.sesion_rbac_cursor(
+                    cur,
+                    bloquear=True
+                )
+
+                if (
+                    p["id"] != v["usuario_id"]
+                    or p["version_sesion"] != v["version_sesion"]
+                    or p["rol"] != v["rol"]
+                    or p["docente_id"] != v["docente_id"]
+                    or not self.permiso_rbac(
+                        p,
+                        "CONSULTAR_PUBLICADOS"
+                    )
+                ):
+
+                    raise PermissionError(
+                        "La sesión cambió."
+                    )
+
+                cur.execute("""
+
+                    SELECT huella_propuesta
+                    FROM horarios_generados
+                    WHERE id = :i
+                    AND estado = 'PUBLICADO'
+                    FOR UPDATE
+
+                """, i=identificador)
+
+                fila = cur.fetchone()
+
+                if not fila or fila[0] != v["huella"]:
+
+                    raise RuntimeError(
+                        "La publicación ya no está vigente."
+                    )
+
+                self.registrar_auditoria_seguridad(
+                    cur,
+                    "ACADEMICA",
+                    "AUTORIZAR_PDF_" + tipo,
+                    "OK",
+                    actor=p["id"],
+                    objetivo=identificador,
+                    periodo=v["periodo_id"]
+                )
+
+        # Guardado seguro: no dejar un PDF incompleto.
+
+        temporal = None
+
+        try:
+
+            with NamedTemporaryFile(
+                dir=ruta.parent,
+                suffix=".tmp",
+                delete=False
+            ) as f:
+
+                temporal = Path(f.name)
+
+                f.write(datos)
+
+            temporal.replace(ruta)
+
+        finally:
+
+            if temporal is not None and temporal.exists():
+
+                temporal.unlink()
+
+        return ruta
+
+
+    # ============================================================
+    # INTERFAZ VISUAL DE EXPORTACION
+    # ============================================================
+
+    def exportar_pdf_oficial_visual(
+        self,
+        identificador=None
+    ):
+
+        from tkinter import filedialog, StringVar
+
+        if not hasattr(self, "ventana"):
+
+            print(
+                "Use la interfaz gráfica para exportar un PDF oficial."
+            )
+
+            return
+
+        try:
+
+            import reportlab
+
+            p = self.sesion_rbac()
+
+            publicaciones = self.listar_publicaciones_rbac()
+
+            if not publicaciones:
+
+                self.messagebox.showinfo(
+                    "PDF",
+                    "Todavía no hay horarios oficiales publicados.",
+                    parent=self.ventana
+                )
+
+                return
+
+        except ImportError:
+
+            self.messagebox.showerror(
+                "PDF",
+                "Instale reportlab con pip.",
+                parent=self.ventana
+            )
+
+            return
+
+        except Exception:
+
+            self.messagebox.showerror(
+                "PDF",
+                "No se pudo consultar Oracle o validar la sesión.",
+                parent=self.ventana
+            )
+
+            return
+
+        ctk = self.ctk
+
+        w = ctk.CTkToplevel(self.ventana)
+
+        w.title("Exportar horario oficial en PDF")
+        w.geometry("590x385")
+        w.transient(self.ventana)
+
+        versiones = {
+
+            f"{anio} · versión {version} · ID {i}": i
+
+            for i, anio, version in publicaciones
+
+        }
+
+        inicial = next(
+            (
+                k for k, i in versiones.items()
+                if i == identificador
+            ),
+            next(iter(versiones))
+        )
+
+        modos = {
+            "Por docente": "DOCENTE"
+        }
+
+        if p["rol"] != "DOCENTE":
+
+            modos.update({
+
+                "Por curso o sección":
+                    "GRUPO",
+
+                "Todos los docentes de una jornada":
+                    "DOCENTES_JORNADA",
+
+                "Todos los cursos de una jornada":
+                    "GRUPOS_JORNADA"
+
+            })
+
+        sv = StringVar(master=w, value=inicial)
+
+        sm = StringVar(
+            master=w,
+            value=next(iter(modos))
+        )
+
+        so = StringVar(master=w, value="")
+
+        opciones = {}
+
+        def etiqueta(t):
+
+            ctk.CTkLabel(
+                w,
+                text=t
+            ).pack(
+                anchor="w",
+                padx=22,
+                pady=(12,2)
+            )
+
+        etiqueta("Versión oficial")
+
+        ctk.CTkOptionMenu(
+            w,
+            variable=sv,
+            values=list(versiones),
+            command=lambda _: recargar()
+        ).pack(fill="x", padx=22)
+
+        etiqueta("Tipo de reporte")
+
+        ctk.CTkOptionMenu(
+            w,
+            variable=sm,
+            values=list(modos),
+            command=lambda _: recargar()
+        ).pack(fill="x", padx=22)
+
+        etiqueta("Docente, sección o jornada")
+
+        selector = ctk.CTkComboBox(
+            w,
+            variable=so,
+            values=["Sin opciones"]
+        )
+
+        selector.pack(fill="x", padx=22)
+
+        estado = ctk.CTkLabel(
+            w,
+            text="",
+            wraplength=530
+        )
+
+        estado.pack(pady=12)
+
+
+        def recargar():
+
+            opciones.clear()
+
+            so.set("")
+
+            boton.configure(state="disabled")
+
+            try:
+
+                v = self.consultar_publicacion_rbac(
+                    versiones[sv.get()]
+                )
+
+                disponibles = self.opciones_pdf_oficial(
+                    v,
+                    modos[sm.get()]
+                )
+
+                opciones.update({
+
+                    f"{nombre} · ID {i}": i
+
+                    for i, nombre in sorted(
+                        disponibles.items(),
+                        key=lambda x: x[1].casefold()
+                    )
+
+                })
+
+                selector.configure(
+                    values=list(opciones) or ["Sin opciones"]
+                )
+
+                if opciones:
+
+                    so.set(next(iter(opciones)))
+
+                    boton.configure(state="normal")
+
+                    estado.configure(
+                        text="Horario oficial listo para exportar."
+                    )
+
+                else:
+
+                    estado.configure(
+                        text="No hay asignaciones autorizadas."
+                    )
+
+            except Exception:
+
+                selector.configure(
+                    values=["Sin opciones"]
+                )
+
+                estado.configure(
+                    text="No se pudo consultar la publicación."
+                )
+
+
+        def exportar():
+
+            if so.get() not in opciones:
+
+                estado.configure(
+                    text="Seleccione una opción válida de la lista."
+                )
+
+                return
+
+            destino = filedialog.asksaveasfilename(
+                parent=w,
+                defaultextension=".pdf",
+                initialfile="horario_oficial.pdf",
+                filetypes=[("Documento PDF", "*.pdf")]
+            )
+
+            if not destino:
+
+                return
+
+            try:
+
+                self.guardar_pdf_oficial(
+                    versiones[sv.get()],
+                    modos[sm.get()],
+                    opciones[so.get()],
+                    destino
+                )
+
+                self.messagebox.showinfo(
+                    "PDF",
+                    "El horario oficial se guardó correctamente.",
+                    parent=w
+                )
+
+                w.destroy()
+
+            except Exception:
+
+                self.messagebox.showerror(
+                    "PDF",
+                    "No se pudo emitir el documento. Revise la "
+                    "sesión, la publicación, la auditoría "
+                    "y la ruta de destino.",
+                    parent=w
+                )
+
+        boton = ctk.CTkButton(
+            w,
+            text="Guardar PDF",
+            command=exportar,
+            fg_color=self.colores["verde"]
+        )
+
+        boton.pack(pady=8)
+
+        recargar()
+
+        if not w.winfo_viewable():
+            w.wait_visibility()
+
+        w.grab_set()
+
+        self.ventana.wait_window(w)
 
 
 # ============================================================
