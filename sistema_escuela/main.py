@@ -931,7 +931,7 @@ class SistemaEscuelaConsola:
                            nombre,
                            rol,
                            clave_hash,
-                           estado, debe_cambiar_clave,
+                           estado, debe_cambiar_clave, version_sesion,
                            CASE
                                WHEN bloqueado_hasta > SYSTIMESTAMP
                                THEN 1
@@ -961,8 +961,7 @@ class SistemaEscuelaConsola:
                     nombre,
                     rol,
                     almacenado,
-                    estado, debe_cambiar,
-                    bloqueado,
+                    estado, debe_cambiar, version_sesion, bloqueado,
                     fallos
                 ) = fila
 
@@ -1006,7 +1005,7 @@ class SistemaEscuelaConsola:
             id=int(i),
             usuario=u,
             nombre=nombre,
-            rol=rol, debe_cambiar_clave=bool(debe_cambiar)
+            rol=rol, debe_cambiar_clave=bool(debe_cambiar), version_sesion=int(version_sesion)
         )
 
 
@@ -1016,19 +1015,27 @@ class SistemaEscuelaConsola:
 
     def habilitar_sesion_inicial(self, principal):
 
-        # Los perfiles de consulta se habilitarán en el bloque RBAC.
+        previo = getattr(self, "_sesion_usuario", None)
 
-        if principal and principal.get("debe_cambiar_clave", True):
+        if not principal or principal.get("debe_cambiar_clave", True):
             return False
-        if not principal or principal.get("rol") not in (
-            "ADMINISTRADOR",
-            "JEFE_HORARIOS"
+
+        if previo and (
+            previo["id"] != principal["id"]
+            or previo["rol"] != principal["rol"]
         ):
+            self._sesion_usuario = None
             return False
 
         self._sesion_usuario = dict(principal)
 
-        return True
+        try:
+            self._sesion_usuario = self.sesion_rbac()
+            return True
+
+        except Exception:
+            self._sesion_usuario = None
+            return False
 
 
     def iniciar_sesion_consola(self):
@@ -1312,6 +1319,11 @@ class SistemaEscuelaConsola:
             self.ventana.destroy()
             return
 
+        if self._sesion_usuario["rol"] not in (
+            "ADMINISTRADOR", "JEFE_HORARIOS"
+        ):
+            self.iniciar_consulta_rbac_visual()
+            return
         self.crear_menu_visual()
 
         self.ctk.CTkLabel(
@@ -1408,7 +1420,7 @@ class SistemaEscuelaConsola:
             ctk.CTkButton(
                 self.sidebar,
                 text=texto,
-                command=accion,
+                command=lambda a=accion: self.ejecutar_administracion_autorizada(a),
                 height=45,
                 anchor="w",
                 corner_radius=8,
@@ -1522,6 +1534,8 @@ class SistemaEscuelaConsola:
 
     def panel_principal_visual(self):
 
+        if not self.permitir_gestion_academica():
+            return
         from collections import defaultdict
 
         ctk = self.ctk
@@ -1964,6 +1978,8 @@ class SistemaEscuelaConsola:
 
     def ejecutar_visual(self, titulo_accion, accion):
 
+        if not self.permitir_gestion_academica():
+            return
         from contextlib import redirect_stdout
         from unittest.mock import patch
         from io import StringIO
@@ -2773,6 +2789,8 @@ class SistemaEscuelaConsola:
 
     def carga_academica_visual(self):
 
+        if not self.permitir_gestion_academica():
+            return
         from pathlib import Path
         from collections import defaultdict
 
@@ -3155,11 +3173,15 @@ class SistemaEscuelaConsola:
             try:
 
                 if principal:
+                    if not self.permitir_gestion_academica():
+                        return
                     accion()
                     continue
 
                 titulo(texto)
 
+                if not self.permitir_gestion_academica():
+                    return
                 accion()
 
             except Cancelar:
@@ -3354,6 +3376,8 @@ class SistemaEscuelaConsola:
 
     def editar_horario_visual(self, bloque_inicial=None, movimientos_iniciales=None, propuesta_esperada=None):
 
+        if not self.permitir_gestion_academica():
+            return
         from tkinter import StringVar, BooleanVar
         from datetime import datetime
         import unicodedata
@@ -4433,6 +4457,8 @@ class SistemaEscuelaConsola:
 
     def deshacer_edicion_motor_visual(self):
 
+        if not self.permitir_gestion_academica():
+            return
         if getattr(self, "_motor_en_curso", False):
 
             print("Espere a que finalice el motor.")
@@ -5008,6 +5034,8 @@ class SistemaEscuelaConsola:
 
     def guardar_propuesta_oracle(self):
 
+        if not self.permitir_gestion_academica():
+            return
         import hashlib
         import oracledb
 
@@ -5407,6 +5435,8 @@ class SistemaEscuelaConsola:
 
     def historial_propuestas_oracle(self):
 
+        if not self.permitir_gestion_academica():
+            return
         import json
         import hashlib
 
@@ -6054,6 +6084,7 @@ class SistemaEscuelaConsola:
                         "Periodo académico no activo."
                     )
 
+                self.comprobar_publicacion_autorizada(cur, actor, permiso)
                 v = self.leer_version_publicacion(
                     cur,
                     identificador,
@@ -6187,6 +6218,8 @@ class SistemaEscuelaConsola:
 
     def publicacion_horarios_visual(self):
 
+        if not self.permitir_gestion_academica():
+            return
         from tkinter import StringVar
 
         ctk = self.ctk
@@ -6539,6 +6572,8 @@ class SistemaEscuelaConsola:
 
     def cuadricula_horario_visual(self):
 
+        if not self.permitir_gestion_academica():
+            return
         from tkinter import StringVar, BooleanVar
         import unicodedata
 
@@ -8026,6 +8061,8 @@ class SistemaEscuelaConsola:
 
     def optimizar_horario_visual(self):
 
+        if not self.permitir_gestion_academica():
+            return
         import threading
         from queue import Queue, Empty
 
@@ -9042,6 +9079,8 @@ class SistemaEscuelaConsola:
 
     def generar_horario_visual(self):
 
+        if not self.permitir_gestion_academica():
+            return
         import threading
         from queue import Queue, Empty
 
@@ -14623,26 +14662,15 @@ class SistemaEscuelaConsola:
 
     def comprobar_admin_usuarios(self, cur):
 
-        sesion = getattr(self, "_sesion_usuario", None)
+        p = self.sesion_rbac_cursor(cur)
 
-        if not sesion or sesion.get("rol") != "ADMINISTRADOR":
+        if not self.permiso_rbac(p, "ADMINISTRAR_USUARIOS"):
+
             raise PermissionError(
                 "Se requiere un administrador autenticado."
             )
 
-        cur.execute("""
-            SELECT rol, estado, debe_cambiar_clave
-            FROM usuarios_sistema
-            WHERE id = :i
-        """, i=sesion["id"])
-
-        if cur.fetchone() != ("ADMINISTRADOR", "ACTIVO", 0):
-
-            raise PermissionError(
-                "La cuenta administrativa ya no está habilitada."
-            )
-
-        return sesion["id"]
+        return p["id"]
 
 
     def registrar_evento_usuario(self, cur, actor, objetivo, accion):
@@ -14881,6 +14909,13 @@ class SistemaEscuelaConsola:
                     cur.execute("""
                         UPDATE usuarios_sistema
                         SET nombre = :n,
+        version_sesion = CASE
+            WHEN rol <> :r
+            OR estado <> :e
+            OR NVL(docente_id,-1) <> NVL(:d,-1)
+            THEN version_sesion + 1
+            ELSE version_sesion
+        END,
                             correo = :c,
                             rol = :r,
                             estado = :e,
@@ -14955,7 +14990,7 @@ class SistemaEscuelaConsola:
 
                     cur.execute("""
                         UPDATE usuarios_sistema
-                        SET clave_hash = :h,
+                        SET clave_hash = :h, version_sesion = version_sesion + 1,
                             debe_cambiar_clave = 1,
                             intentos_fallidos = 0,
                             bloqueado_hasta = NULL
@@ -15007,7 +15042,7 @@ class SistemaEscuelaConsola:
                            CASE
                                WHEN bloqueado_hasta > SYSTIMESTAMP
                                THEN 1 ELSE 0
-                           END
+                           END, version_sesion
                     FROM usuarios_sistema
                     WHERE id = :i
                     FOR UPDATE
@@ -15027,7 +15062,7 @@ class SistemaEscuelaConsola:
 
                 cur.execute("""
                     UPDATE usuarios_sistema
-                    SET clave_hash = :h,
+                    SET clave_hash = :h, version_sesion = version_sesion + 1,
                         debe_cambiar_clave = 0,
                         intentos_fallidos = 0,
                         bloqueado_hasta = NULL
@@ -15046,7 +15081,7 @@ class SistemaEscuelaConsola:
             usuario=fila[0],
             nombre=fila[1],
             rol=fila[2],
-            debe_cambiar_clave=False
+            debe_cambiar_clave=False, version_sesion=int(fila[6])+1
         )
 
 
@@ -15565,6 +15600,618 @@ class SistemaEscuelaConsola:
                 parent=self.ventana
             )
 
+    # ============================================================
+    # 4.2 A - CONTROL DE ACCESO POR ROLES
+    # ============================================================
+
+    def sesion_rbac_cursor(self, cur, bloquear=False):
+
+        s = getattr(self, "_sesion_usuario", None)
+
+        if not s:
+            raise PermissionError(
+                "Inicie sesión nuevamente."
+            )
+
+        cur.execute("""
+            SELECT id,
+                   usuario,
+                   nombre,
+                   rol,
+                   estado,
+                   debe_cambiar_clave,
+                   docente_id,
+                   version_sesion
+            FROM usuarios_sistema
+            WHERE id = :i
+        """ + (" FOR UPDATE" if bloquear else ""), i=s["id"])
+
+        f = cur.fetchone()
+
+        roles = (
+            "ADMINISTRADOR",
+            "JEFE_HORARIOS",
+            "DIRECTOR",
+            "SECRETARIO",
+            "CONSEJERO",
+            "DOCENTE"
+        )
+
+        if (
+            not f
+            or f[4] != "ACTIVO"
+            or f[5] != 0
+            or f[3] not in roles
+            or f[1] != s["usuario"]
+            or f[3] != s["rol"]
+            or f[7] != s.get("version_sesion")
+            or (
+                "docente_id" in s
+                and f[6] != s["docente_id"]
+            )
+        ):
+
+            raise PermissionError(
+                "Sesión revocada. Cierre el sistema "
+                "y vuelva a ingresar."
+            )
+
+        if f[3] == "DOCENTE" and f[6] is None:
+            raise PermissionError(
+                "La cuenta docente no está vinculada."
+            )
+
+        return dict(
+            id=f[0],
+            usuario=f[1],
+            nombre=f[2],
+            rol=f[3],
+            debe_cambiar_clave=False,
+            docente_id=f[6],
+            version_sesion=f[7]
+        )
+
+
+    def sesion_rbac(self):
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                return self.sesion_rbac_cursor(cur)
+
+
+    def permiso_rbac(self, principal, accion):
+
+        rol = principal["rol"]
+
+        if accion == "CONSULTAR_PUBLICADOS":
+
+            return rol in (
+                "ADMINISTRADOR",
+                "JEFE_HORARIOS",
+                "DIRECTOR",
+                "SECRETARIO",
+                "CONSEJERO",
+                "DOCENTE"
+            )
+
+        if accion == "ADMINISTRAR_USUARIOS":
+
+            return rol == "ADMINISTRADOR"
+
+        if accion in (
+            "GESTION_ACADEMICA",
+            "SOLICITAR_REVISION",
+            "APROBAR_HORARIO",
+            "RECHAZAR_HORARIO",
+            "PUBLICAR_HORARIO"
+        ):
+
+            return rol in (
+                "ADMINISTRADOR",
+                "JEFE_HORARIOS"
+            )
+
+        return False
+
+
+    def autorizar_accion_horario(self, accion):
+
+        p = self.sesion_rbac()
+
+        return (
+            int(p["id"])
+            if self.permiso_rbac(p, accion)
+            else None
+        )
+
+
+    def comprobar_publicacion_autorizada(
+        self,
+        cur,
+        actor,
+        accion
+    ):
+
+        p = self.sesion_rbac_cursor(
+            cur,
+            bloquear=True
+        )
+
+        if (
+            p["id"] != actor
+            or not self.permiso_rbac(p, accion)
+        ):
+            raise PermissionError(
+                "Permiso de publicación revocado."
+            )
+
+
+    def permitir_gestion_academica(self):
+
+        try:
+
+            if not self.permiso_rbac(
+                self.sesion_rbac(),
+                "GESTION_ACADEMICA"
+            ):
+                raise PermissionError(
+                    "Este perfil es de solo consulta."
+                )
+
+            return True
+
+        except Exception as error:
+
+            if hasattr(self, "ventana"):
+
+                self.messagebox.showerror(
+                    "Permisos",
+                    str(error),
+                    parent=self.ventana
+                )
+
+            else:
+
+                print("Acceso académico no autorizado.")
+
+            return False
+
+
+    def ejecutar_administracion_autorizada(self, accion):
+
+        if self.permitir_gestion_academica():
+            return accion()
+
+
+    # ============================================================
+    # CONSULTA DE HORARIOS OFICIALES
+    # ============================================================
+
+    def listar_publicaciones_rbac(self):
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                p = self.sesion_rbac_cursor(cur)
+
+                if not self.permiso_rbac(
+                    p,
+                    "CONSULTAR_PUBLICADOS"
+                ):
+                    raise PermissionError(
+                        "Consulta no autorizada."
+                    )
+
+                cur.execute("""
+                    SELECT h.id,
+                           p.anio,
+                           h.version
+                    FROM horarios_generados h
+                    JOIN periodos_academicos p
+                        ON p.id = h.periodo_id
+                    WHERE h.estado = 'PUBLICADO'
+                    ORDER BY p.anio DESC,
+                             h.version DESC
+                """)
+
+                return cur.fetchall()
+
+
+    def consultar_publicacion_rbac(self, identificador):
+
+        conexion = self.conexion_academica()
+
+        with self.repo.transaccion(escritura=False):
+
+            with conexion.cursor() as cur:
+
+                p = self.sesion_rbac_cursor(cur)
+
+                if not self.permiso_rbac(
+                    p,
+                    "CONSULTAR_PUBLICADOS"
+                ):
+                    raise PermissionError(
+                        "Consulta no autorizada."
+                    )
+
+                cur.execute("""
+                    SELECT id
+                    FROM horarios_generados
+                    WHERE id = :i
+                    AND estado = 'PUBLICADO'
+                """, i=identificador)
+
+                if cur.fetchone() is None:
+
+                    raise PermissionError(
+                        "La versión no está publicada."
+                    )
+
+                v = self.leer_version_publicacion(
+                    cur,
+                    identificador
+                )
+
+                if v["estado"] != "PUBLICADO":
+
+                    raise PermissionError(
+                        "La publicación ha cambiado."
+                    )
+
+        entrada = v["entrada"]
+
+        G, D, E, M = (
+            entrada[k]
+            for k in (
+                "grupos",
+                "docentes",
+                "espacios",
+                "materias"
+            )
+        )
+
+        filas = []
+
+        for f in v["filas"]:
+
+            for materia_id, docente_id, espacio_id in zip(
+                f["materia_ids"],
+                f["docente_ids"],
+                f["espacio_ids"]
+            ):
+
+                # Los docentes reciben exclusivamente sus asignaciones.
+
+                if (
+                    p["rol"] == "DOCENTE"
+                    and docente_id != p["docente_id"]
+                ):
+                    continue
+
+                filas.append(
+                    dict(
+                        dia=f["dia"],
+                        inicio=f["inicio_min"],
+                        fin=f["fin_min"],
+                        turno=G[f["grupo_id"]]["turno"],
+                        grupo=G[f["grupo_id"]]["nombre"],
+                        materia=M.get(materia_id, str(materia_id)),
+                        docente=D[docente_id]["nombre"],
+                        espacio=E[espacio_id]["nombre"]
+                    )
+                )
+
+        filas.sort(
+            key=lambda f: (
+                f["dia"],
+                f["inicio"],
+                f["grupo"],
+                f["docente"]
+            )
+        )
+
+        return dict(
+            anio=entrada["anio"],
+            version=v["version"],
+            filas=filas
+        )
+
+
+    # ============================================================
+    # INTERFAZ INSTITUCIONAL DE SOLO CONSULTA
+    # ============================================================
+
+    def iniciar_consulta_rbac_visual(self):
+
+        from tkinter import StringVar
+
+        ctk = self.ctk
+
+        panel = ctk.CTkFrame(
+            self.ventana,
+            fg_color=self.colores["fondo"]
+        )
+
+        panel.grid(
+            row=0,
+            column=0,
+            columnspan=2,
+            sticky="nsew"
+        )
+
+        p = self.sesion_rbac()
+
+        ctk.CTkLabel(
+            panel,
+            text="AsignaDoc · Horarios oficiales",
+            font=("Arial", 26, "bold")
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=(20, 4)
+        )
+
+        ctk.CTkLabel(
+            panel,
+            text=(
+                p["nombre"]
+                + " · "
+                + p["rol"]
+                + " · Solo consulta"
+            )
+        ).pack(
+            anchor="w",
+            padx=25,
+            pady=(0, 12)
+        )
+
+        controles = ctk.CTkFrame(
+            panel,
+            fg_color="transparent"
+        )
+
+        controles.pack(
+            fill="x",
+            padx=25,
+            pady=5
+        )
+
+        mapa = {}
+
+        seleccion = StringVar(
+            master=self.ventana,
+            value="Sin publicaciones"
+        )
+
+        selector = ctk.CTkOptionMenu(
+            controles,
+            variable=seleccion,
+            values=["Sin publicaciones"]
+        )
+
+        selector.pack(
+            side="left",
+            padx=5
+        )
+
+        buscar = ctk.CTkEntry(
+            controles,
+            placeholder_text=(
+                "Buscar sección, materia, docente o espacio"
+            )
+        )
+
+        buscar.pack(
+            side="left",
+            fill="x",
+            expand=True,
+            padx=5
+        )
+
+        reporte = ctk.CTkTextbox(
+            panel,
+            wrap="word",
+            font=("Arial", 14)
+        )
+
+        reporte.pack(
+            fill="both",
+            expand=True,
+            padx=25,
+            pady=10
+        )
+
+        reporte.configure(state="disabled")
+
+        def mostrar(texto):
+
+            reporte.configure(state="normal")
+            reporte.delete("1.0", "end")
+            reporte.insert("1.0", texto)
+            reporte.configure(state="disabled")
+
+        def hora(n):
+
+            return f"{int(n)//60:02d}:{int(n)%60:02d}"
+
+        def dibujar(_=None):
+
+            mostrar("")
+
+            i = mapa.get(seleccion.get())
+
+            try:
+
+                if i is None:
+
+                    self.sesion_rbac()
+
+                    mostrar(
+                        "Todavía no hay horarios oficiales publicados."
+                    )
+
+                    return
+
+                v = self.consultar_publicacion_rbac(i)
+
+                termino = buscar.get().strip().casefold()
+
+                filas = [
+                    f for f in v["filas"]
+                    if termino in " ".join(
+                        str(f[k])
+                        for k in (
+                            "turno",
+                            "grupo",
+                            "materia",
+                            "docente",
+                            "espacio"
+                        )
+                    ).casefold()
+                ]
+
+                lineas = [
+                    f"Periodo {v['anio']} · "
+                    f"Versión {v['version']} · PUBLICADO",
+                    ""
+                ]
+
+                for dia in sorted(DIAS):
+
+                    lineas.append(DIAS[dia].upper())
+
+                    for f in filas:
+
+                        if f["dia"] == dia:
+
+                            lineas.append(
+                                f"{hora(f['inicio'])}–"
+                                f"{hora(f['fin'])} | "
+                                f"{f['turno']} | "
+                                f"{f['grupo']} | "
+                                f"{f['materia']} | "
+                                f"{f['docente']} | "
+                                f"{f['espacio']}"
+                            )
+
+                    lineas.append("")
+
+                if not filas:
+
+                    lineas.append(
+                        "No hay asignaciones para esta consulta."
+                    )
+
+                mostrar(chr(10).join(lineas))
+
+            except Exception as error:
+
+                mostrar(
+                    "Consulta no disponible: "
+                    + str(error)
+                )
+
+        def recargar():
+
+            mostrar("")
+
+            try:
+
+                registros = self.listar_publicaciones_rbac()
+
+                mapa.clear()
+
+                mapa.update({
+                    f"{anio} · v{version}": i
+                    for i, anio, version in registros
+                })
+
+                valores = list(mapa) or ["Sin publicaciones"]
+
+                selector.configure(values=valores)
+
+                if seleccion.get() not in valores:
+                    seleccion.set(valores[0])
+
+                dibujar()
+
+            except Exception as error:
+
+                mapa.clear()
+
+                selector.configure(
+                    values=["Sin publicaciones"]
+                )
+
+                seleccion.set("Sin publicaciones")
+
+                mostrar(
+                    "Consulta no disponible: "
+                    + str(error)
+                )
+
+        selector.configure(command=dibujar)
+
+        buscar.bind("<Return>", dibujar)
+
+        ctk.CTkButton(
+            controles,
+            text="Consultar",
+            command=dibujar
+        ).pack(side="left", padx=5)
+
+        ctk.CTkButton(
+            controles,
+            text="Actualizar",
+            command=recargar
+        ).pack(side="left", padx=5)
+
+        pie = ctk.CTkFrame(
+            panel,
+            fg_color="transparent"
+        )
+
+        pie.pack(
+            fill="x",
+            padx=25,
+            pady=(0, 12)
+        )
+
+        ctk.CTkButton(
+            pie,
+            text="Cambiar mi contraseña",
+            command=self.cambiar_mi_clave_visual
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            pie,
+            text="Cerrar sesión",
+            command=self.ventana.destroy
+        ).pack(side="right")
+
+        self.ventana.protocol(
+            "WM_DELETE_WINDOW",
+            self.ventana.destroy
+        )
+
+        recargar()
+
+        try:
+
+            self.ventana.mainloop()
+
+        finally:
+
+            self._sesion_usuario = None
+
 
 # ============================================================
 # FUNCIÓN PRINCIPAL
@@ -15582,6 +16229,11 @@ def main() -> int:
 
         if "--consola" in sys.argv:
             if not sistema.iniciar_sesion_consola():
+                return 1
+            if sistema._sesion_usuario["rol"] not in (
+                "ADMINISTRADOR", "JEFE_HORARIOS"
+            ):
+                print("Este perfil debe ingresar mediante la interfaz gráfica.")
                 return 1
             sistema.menu_principal()
         else:
